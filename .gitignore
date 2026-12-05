@@ -1,0 +1,43 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Build tools and intermediate artifacts
+build/
+tools/
+versions/
+
+# Keep the ready-to-run application, but not other distribution data
+dist/*
+!dist/PrinterTool.exe
+
+# Local application data and credentials
+settings.json
+logs/
+dumps/
+results/
+дампы/
+проверка exe/
+*.log
+
+# Generated maps, comparisons and development artifacts
+analysis_results/
+comparison_*/
+patched_validation/
+report_validation/
+v2_validation/
+test_compare_*/
+live_capture_*/
+originals/
+/cc2_raw_dump*.jsonl
+/mesh_*
+/comparison_0.js
+/viewer_0.js
+/overlay_feedback.png
+/delta_feedback.png
+
+# Local planning files
+/Техническое задание.txt
+/Инструкция.txt
