@@ -23,6 +23,7 @@ exe = EXE(
     a.datas,
     [],
     name='CC2-Bed-Mesh',
+    icon='assets/cc2-bed-mesh-icon.ico',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

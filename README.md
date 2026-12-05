@@ -149,6 +149,7 @@ python cc2_app.py
 | `cc2_mesh_sniffer.py` | Приём и сохранение MQTT-сообщений |
 | `cc2_bed_mesh_3d.py` | Анализ касаний и построение карт |
 | `CC2-Bed-Mesh.spec` | Конфигурация PyInstaller |
+| `assets/cc2-bed-mesh-icon.ico` | Иконка приложения |
 | `requirements.txt` | Зависимости для запуска и сборки |
 | `dist/CC2-Bed-Mesh.exe` | Готовое приложение для Windows |
 
