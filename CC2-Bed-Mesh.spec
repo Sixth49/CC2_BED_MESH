@@ -22,7 +22,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='PrinterTool',
+    name='CC2-Bed-Mesh',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PrinterTool — sequential Textual interface for CC2 capture and bed maps."""
+"""CC2 Bed Mesh — sequential Textual interface for CC2 capture and bed maps."""
 
 import os
 import webbrowser
@@ -26,7 +26,7 @@ STATUS_NAMES = {
 class ConfirmExitScreen(ModalScreen[bool]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
-            yield Static("Выйти из PrinterTool?", classes="title")
+            yield Static("Выйти из CC2 Bed Mesh?", classes="title")
             yield Static("Если идёт запись, она будет остановлена и помечена как незавершённая.")
             with Horizontal(classes="buttons"):
                 yield Button("Выйти", id="confirm-exit", variant="error")
@@ -79,7 +79,7 @@ class HelpScreen(Screen):
     def compose(self) -> ComposeResult:
         yield Header()
         with VerticalScroll(classes="panel"):
-            yield Static("Справка PrinterTool", classes="title")
+            yield Static("Справка CC2 Bed Mesh", classes="title")
             yield Static(
                 "1. Выберите сохранённый принтер или введите IP и пароль нового.\n"
                 "2. После проверки нажмите «Начать запись дампа» и запустите автовыравнивание.\n"
@@ -104,7 +104,7 @@ class MainMenuScreen(Screen):
     def compose(self) -> ComposeResult:
         yield Header()
         with Vertical(classes="panel"):
-            yield Static("PrinterTool — Elegoo Centauri Carbon 2", classes="title")
+            yield Static("CC2 Bed Mesh — Elegoo Centauri Carbon 2", classes="title")
             yield Static("Запись конфигурации и формирование карты стола")
             yield Button("Новая запись дампа", id="new-capture", variant="primary")
             yield Button("Сформировать карту из существующего дампа", id="existing-dump")
@@ -617,7 +617,7 @@ class ResultScreen(Screen):
 
 
 class PrinterToolApp(App):
-    TITLE = "PrinterTool — Elegoo CC2"
+    TITLE = "CC2 Bed Mesh — Elegoo Centauri Carbon 2"
     BINDINGS = [
         ("ctrl+q", "request_quit", "Выход"),
         ("ctrl+c", "request_quit", "Выход"),

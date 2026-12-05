@@ -11,7 +11,7 @@ versions/
 
 # Keep the ready-to-run application, but not other distribution data
 dist/*
-!dist/PrinterTool.exe
+!dist/CC2-Bed-Mesh.exe
 
 # Local application data and credentials
 settings.json
