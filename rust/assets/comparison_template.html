@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="ru"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>CC2 — сравнение</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.27.0/plotly.min.js"></script>
+<style>
+body{margin:0;background:#101820;color:#e8edf2;font-family:Segoe UI,Arial,sans-serif}
+.wrap{padding:18px;max-width:1500px;margin:auto}h1{font-size:24px;margin:0 0 8px}h2{margin:20px 0 8px;font-size:20px}
+.hint,.range{color:#a9bac6}.toolbar{display:flex;gap:8px;flex-wrap:wrap;margin:18px 0}
+button{border:1px solid #466578;border-radius:7px;padding:9px 15px;background:#1c2a35;color:#e8edf2;cursor:pointer}
+button.active{background:#147aa5;border-color:#63d2ff}.tab-panel[hidden]{display:none!important}
+.maps{display:grid;grid-template-columns:minmax(0,3fr) minmax(350px,2fr);gap:14px;align-items:start}
+.map{min-height:580px;background:#141d25;border-radius:8px}.map.heatmap{min-height:0;width:100%;max-width:700px;aspect-ratio:1/1;justify-self:center}
+.overlay-map{height:680px}.section-note{margin:0;color:#a9bac6}
+.layer-controls{display:grid;grid-template-columns:repeat(2,minmax(240px,320px));gap:12px;margin:16px 0}
+.layer-control{background:#1c2a35;border:1px solid #344b5b;border-radius:8px;padding:12px 14px}
+.layer-title{display:flex;align-items:center;gap:9px;font-weight:600;cursor:pointer}.layer-title input{width:18px;height:18px;margin:0}
+.swatch{width:14px;height:14px;border-radius:3px;display:inline-block}.swatch.first{background:#5b8ff9}.swatch.second{background:#e65858}
+.opacity-row{display:flex;justify-content:space-between;margin-top:10px;color:#c6d1d9}.layer-control input[type=range]{width:100%;margin:8px 0 0;accent-color:#38a9d4}
+@media(max-width:900px){.maps{grid-template-columns:1fr}.map{min-height:480px}.map.heatmap{min-height:0}.overlay-map{height:560px}.layer-controls{grid-template-columns:1fr}}
+</style></head>
+<body><div class="wrap"><h1>Сравнение двух замеров</h1>
+<div class="hint">Карты можно просмотреть независимо, наложить друг на друга или посмотреть разницу «второй − первый».</div>
+<div class="toolbar" role="tablist">
+<button class="active" data-tab="separate" role="tab">По отдельности</button>
+<button data-tab="overlay" role="tab">Наложение</button>
+<button data-tab="delta" role="tab">Разница</button>
+</div>
+<section id="separate" class="tab-panel">
+<div class="toolbar">
+<button id="separate-absolute" class="active">Абсолютные Z</button>
+<button id="separate-relative">Отклонения от среднего</button>
+</div>
+<p class="section-note" id="separate-mode-note">Исходные координаты Z принтера в момент касания.</p>
+<h2>Первый замер</h2><div class="range">Диапазон: <span id="first-range"></span> мм &nbsp;·&nbsp; <b>Перепад: <span id="first-ptv"></span> мм</b></div>
+<div class="maps"><div id="first-surface" class="map"></div><div id="first-heatmap" class="map heatmap"></div></div>
+<h2>Второй замер</h2><div class="range">Диапазон: <span id="second-range"></span> мм &nbsp;·&nbsp; <b>Перепад: <span id="second-ptv"></span> мм</b></div>
+<div class="maps"><div id="second-surface" class="map"></div><div id="second-heatmap" class="map heatmap"></div></div>
+</section>
+<section id="overlay" class="tab-panel" hidden>
+<h2>Наложение двух 3D-карт</h2>
+<p class="section-note">Каждый слой можно скрыть или сделать более прозрачным. Цветовые шкалы убраны, чтобы не перекрывать поверхности.</p>
+<div class="layer-controls">
+<div class="layer-control">
+<label class="layer-title" for="show-first"><input id="show-first" type="checkbox" checked><span class="swatch first"></span>Первый замер</label>
+<div class="opacity-row"><label for="opacity-first">Прозрачность</label><output id="opacity-first-value">25 %</output></div>
+<input id="opacity-first" type="range" min="0" max="100" value="25" step="1" aria-label="Прозрачность первого замера">
+</div>
+<div class="layer-control">
+<label class="layer-title" for="show-second"><input id="show-second" type="checkbox" checked><span class="swatch second"></span>Второй замер</label>
+<div class="opacity-row"><label for="opacity-second">Прозрачность</label><output id="opacity-second-value">40 %</output></div>
+<input id="opacity-second" type="range" min="0" max="100" value="40" step="1" aria-label="Прозрачность второго замера">
+</div>
+</div>
+<div id="overlay-surface" class="map overlay-map"></div>
+</section>
+<section id="delta" class="tab-panel" hidden>
+<h2>Разница: второй − первый</h2>
+<p class="section-note">Отрицательное значение — второй замер ниже первого; положительное — выше. Ноль — без изменений.</p>
+<div class="maps"><div id="delta-surface" class="map"></div><div id="delta-heatmap" class="map heatmap"></div></div>
+</section>
+</div>
+<script>
+const xs=__XS__,ys=__YS__;
+const first=__FIRST__;
+const second=__SECOND__;
+const delta=__DELTA__;
+const zero=delta.map(row=>row.map(()=>0));
+const firstValues=first.flat(),secondValues=second.flat(),deltaValues=delta.flat();
+const sharedMin=Math.min(...firstValues,...secondValues),sharedMax=Math.max(...firstValues,...secondValues);
+function centered(z){const mean=z.flat().reduce((sum,value)=>sum+value,0)/z.flat().length;
+  return z.map(row=>row.map(value=>value-mean));}
+const firstRelative=centered(first),secondRelative=centered(second);
+const relativeValues=[...firstRelative.flat(),...secondRelative.flat()];
+const relativeLimit=Math.max(...relativeValues.map(Math.abs))||0.001;
+const deltaLimit=Math.max(...deltaValues.map(Math.abs))||0.001;
+let separateRelative=false;
+const common={paper_bgcolor:'#141d25',plot_bgcolor:'#141d25',font:{color:'#e8edf2'},showlegend:false};
+const config={responsive:true,displaylogo:false};
+function surfaceLayout(title,range){
+  return {...common,margin:{l:0,r:0,t:10,b:0},scene:{xaxis:{title:'X, мм'},yaxis:{title:'Y, мм'},
+  zaxis:{title:title,range:range},aspectratio:{x:1,y:1,z:.35}}};
+}
+function heatLayout(){
+  return {...common,xaxis:{title:'X, мм',constrain:'domain'},
+  yaxis:{title:'Y, мм',scaleanchor:'x',scaleratio:1,constrain:'domain'},margin:{l:65,r:20,t:20,b:55}};
+}
+function heatTrace(z,min,max){
+  return {type:'heatmap',x:xs,y:ys,z:z,text:z,texttemplate:'%{z:.3f}',textfont:{size:10,color:'#111111'},
+  colorscale:'RdBu',reversescale:true,zmin:min,zmax:max,colorbar:{title:'мм'},
+  hovertemplate:'X %{x}<br>Y %{y}<br>%{z:.4f} мм<extra></extra>'};
+}
+function drawPair(prefix,z,name,min,max,relativeMode){
+  const values=z.flat(),minimum=Math.min(...values),maximum=Math.max(...values);
+  document.getElementById(prefix+'-range').textContent=minimum.toFixed(4)+' … '+maximum.toFixed(4);
+  document.getElementById(prefix+'-ptv').textContent=(maximum-minimum).toFixed(4);
+  Plotly.react(prefix+'-surface',[{type:'surface',x:xs,y:ys,z:z,name:name,colorscale:'RdBu',reversescale:true,
+  cmin:min,cmax:max,colorbar:{title:'мм'}}],surfaceLayout(relativeMode?'Отклонение, мм':'Z, мм',[min,max]),config);
+  Plotly.react(prefix+'-heatmap',[heatTrace(z,min,max)],heatLayout(),config);
+}
+function drawSeparate(){
+  const firstData=separateRelative?firstRelative:first,secondData=separateRelative?secondRelative:second;
+  const min=separateRelative?-relativeLimit:sharedMin,max=separateRelative?relativeLimit:sharedMax;
+  document.getElementById('separate-absolute').classList.toggle('active',!separateRelative);
+  document.getElementById('separate-relative').classList.toggle('active',separateRelative);
+  document.getElementById('separate-mode-note').textContent=separateRelative?
+    'Ноль — средний уровень каждого замера; положительные значения выше среднего, отрицательные — ниже.':
+    'Исходные координаты Z принтера в момент касания.';
+  drawPair('first',firstData,'Первый замер',min,max,separateRelative);
+  drawPair('second',secondData,'Второй замер',min,max,separateRelative);
+}
+function setSeparateMode(relativeMode){separateRelative=relativeMode;drawSeparate();}
+function overlayOpacity(name){return 1-Number(document.getElementById('opacity-'+name).value)/100;}
+function drawOverlay(){
+  Plotly.newPlot('overlay-surface',[
+  {type:'surface',x:xs,y:ys,z:first,name:'Первый замер',colorscale:'Blues',opacity:overlayOpacity('first'),
+  visible:document.getElementById('show-first').checked,cmin:sharedMin,cmax:sharedMax,showscale:false,
+  hovertemplate:'Первый замер<br>X %{x}<br>Y %{y}<br>%{z:.4f} мм<extra></extra>'},
+  {type:'surface',x:xs,y:ys,z:second,name:'Второй замер',colorscale:'Reds',opacity:overlayOpacity('second'),
+  visible:document.getElementById('show-second').checked,cmin:sharedMin,cmax:sharedMax,showscale:false,
+  hovertemplate:'Второй замер<br>X %{x}<br>Y %{y}<br>%{z:.4f} мм<extra></extra>'}],
+  surfaceLayout('Z, мм',[sharedMin,sharedMax]),config);
+}
+function updateOverlayLayer(name,index){
+  const transparency=Number(document.getElementById('opacity-'+name).value);
+  document.getElementById('opacity-'+name+'-value').textContent=transparency+' %';
+  if(!drawn.overlay)return;
+  Plotly.restyle('overlay-surface',{
+    visible:[document.getElementById('show-'+name).checked],opacity:[1-transparency/100]
+  },[index]);
+}
+function drawDelta(){
+  Plotly.newPlot('delta-surface',[{type:'surface',x:xs,y:ys,z:delta,colorscale:'RdBu',reversescale:true,
+  cmin:-deltaLimit,cmax:deltaLimit,colorbar:{title:'Разница, мм'}},
+  {type:'surface',x:xs,y:ys,z:zero,opacity:.2,colorscale:[[0,'#aaaaaa'],[1,'#aaaaaa']],showscale:false,hoverinfo:'skip'}],
+  surfaceLayout('Разница, мм',[-deltaLimit,deltaLimit]),config);
+  const heat=heatTrace(delta,-deltaLimit,deltaLimit);heat.zmid=0;
+  Plotly.newPlot('delta-heatmap',[heat],heatLayout(),config);
+}
+const renderers={separate:drawSeparate,overlay:drawOverlay,delta:drawDelta};
+const drawn={separate:false,overlay:false,delta:false};
+const plotIds={separate:['first-surface','first-heatmap','second-surface','second-heatmap'],overlay:['overlay-surface'],delta:['delta-surface','delta-heatmap']};
+function resizeTab(name){requestAnimationFrame(()=>plotIds[name].forEach(id=>Plotly.Plots.resize(id)));}
+function activate(name){
+  document.querySelectorAll('.tab-panel').forEach(panel=>panel.hidden=panel.id!==name);
+  document.querySelectorAll('[data-tab]').forEach(button=>button.classList.toggle('active',button.dataset.tab===name));
+  if(!drawn[name]){renderers[name]();drawn[name]=true;}else{resizeTab(name);}
+}
+document.querySelectorAll('[data-tab]').forEach(button=>button.addEventListener('click',()=>activate(button.dataset.tab)));
+document.getElementById('separate-absolute').addEventListener('click',()=>setSeparateMode(false));
+document.getElementById('separate-relative').addEventListener('click',()=>setSeparateMode(true));
+['first','second'].forEach((name,index)=>{
+  document.getElementById('show-'+name).addEventListener('change',()=>updateOverlayLayer(name,index));
+  document.getElementById('opacity-'+name).addEventListener('input',()=>updateOverlayLayer(name,index));
+});
+window.addEventListener('resize',()=>{const active=document.querySelector('[data-tab].active').dataset.tab;resizeTab(active);});
+activate('separate');
+</script></body></html>

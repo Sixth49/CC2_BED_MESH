@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CC2 — карта стола</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/plotly.js/2.27.0/plotly.min.js"></script>
+<style>
+:root { color-scheme: light dark; }
+body { margin:0; font-family:Segoe UI,Arial,sans-serif; background:#101820; color:#e8edf2; }
+.wrap { max-width:1500px; margin:auto; padding:18px; }
+h1 { font-size:22px; margin:0 0 8px; }
+.hint { color:#a9bac6; font-size:14px; }
+.toolbar { display:flex; gap:8px; margin:16px 0; flex-wrap:wrap; }
+button { border:1px solid #466578; border-radius:7px; padding:9px 15px; background:#1c2a35; color:#e8edf2; cursor:pointer; }
+button.active { background:#147aa5; border-color:#63d2ff; }
+.stats { display:flex; gap:10px; flex-wrap:wrap; margin:10px 0; }
+.stat { background:#1c2a35; border-radius:7px; padding:8px 12px; }
+.maps { display:grid; grid-template-columns:minmax(0,3fr) minmax(350px,2fr); gap:14px; align-items:start; }
+.map { min-height:600px; background:#141d25; border-radius:8px; }
+.map.heatmap { min-height:0; width:100%; max-width:700px; aspect-ratio:1/1; justify-self:center; }
+.footer { color:#a9bac6; font-size:13px; margin-top:12px; }
+@media (max-width:900px) { .maps { grid-template-columns:1fr; } .map { min-height:500px; } .map.heatmap { min-height:0; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>Elegoo Centauri Carbon 2 — карта стола</h1>
+<div class="hint">Слева — интерактивная 3D-поверхность, справа — квадратная тепловая карта тех же значений с высотами в ячейках.</div>
+<div class="toolbar">
+<button id="absolute">Абсолютные Z</button>
+<button id="relative" class="active">Отклонения от среднего</button>
+</div>
+<div class="stats">
+<div class="stat">Режим: <b id="mode"></b></div>
+<div class="stat">Минимум: <b id="minimum"></b> мм</div>
+<div class="stat">Максимум: <b id="maximum"></b> мм</div>
+<div class="stat">Перепад: <b id="ptv"></b> мм</div>
+<div class="stat">Средний абсолютный Z: <b>__MEAN__</b> мм</div>
+</div>
+<div class="maps"><div id="surface" class="map"></div><div id="heatmap" class="map heatmap"></div></div>
+<div class="footer">3D: вращение — левая кнопка мыши, масштаб — колесо. Ноль относительного режима — средний уровень текущего замера, не аппаратный Z=0.</div>
+</div>
+<script>
+const xs = __XS__;
+const ys = __YS__;
+const absolute = __ABSOLUTE__;
+const relative = __RELATIVE__;
+let current = relative;
+let isRelative = true;
+const zero = absolute.map(row => row.map(() => 0));
+const common = {paper_bgcolor:'#141d25', plot_bgcolor:'#141d25', font:{color:'#e8edf2'}, showlegend:false};
+function values(z) { return z.flat().filter(v => v !== null && Number.isFinite(v)); }
+function heatmapLayout() {
+  return {...common,
+    xaxis:{title:'X, мм',constrain:'domain'},
+    yaxis:{title:'Y, мм',scaleanchor:'x',scaleratio:1,constrain:'domain'},
+    margin:{l:65,r:20,t:20,b:55}};
+}
+function draw(z, relativeMode) {
+  const v = values(z), min = Math.min(...v), max = Math.max(...v);
+  const limit = Math.max(...v.map(Math.abs));
+  document.getElementById('mode').textContent = relativeMode ? 'отклонения от среднего' : 'абсолютные координаты';
+  document.getElementById('minimum').textContent = min.toFixed(4);
+  document.getElementById('maximum').textContent = max.toFixed(4);
+  document.getElementById('ptv').textContent = (max-min).toFixed(4);
+  document.getElementById('absolute').classList.toggle('active', !relativeMode);
+  document.getElementById('relative').classList.toggle('active', relativeMode);
+  const surface = {type:'surface', x:xs, y:ys, z:z, colorscale:'RdBu', reversescale:true,
+    colorbar:{title:'мм'}, cmin:relativeMode ? -limit : undefined,
+    cmax:relativeMode ? limit : undefined, name:'Стол'};
+  const plane = {type:'surface', x:xs, y:ys, z:zero, opacity:relativeMode ? 0.22 : 0,
+    colorscale:[[0,'#aaaaaa'],[1,'#aaaaaa']], showscale:false, hoverinfo:'skip'};
+  Plotly.react('surface', [surface, plane], {...common, margin:{l:0,r:0,t:10,b:0},
+    scene:{xaxis:{title:'X, мм'},yaxis:{title:'Y, мм'},zaxis:{title:relativeMode?'Отклонение, мм':'Z, мм'},
+    aspectratio:{x:1,y:1,z:0.35}}}, {responsive:true,displaylogo:false});
+  Plotly.react('heatmap', [{type:'heatmap', x:xs, y:ys, z:z, text:z,
+    texttemplate:'%{z:.3f}', textfont:{size:10,color:'#111111'},
+    colorscale:'RdBu', reversescale:true,
+    zmid:relativeMode?0:undefined, zmin:relativeMode?-limit:undefined,
+    zmax:relativeMode?limit:undefined, colorbar:{title:'мм'},
+    hovertemplate:'X %{x}<br>Y %{y}<br>%{z:.4f} мм<extra></extra>'}],
+    heatmapLayout(), {responsive:true,displaylogo:false});
+}
+document.getElementById('absolute').onclick = () => draw(absolute, false);
+document.getElementById('relative').onclick = () => draw(relative, true);
+window.addEventListener('resize', () => { Plotly.Plots.resize('surface'); Plotly.Plots.resize('heatmap'); });
+draw(current, isRelative);
+</script>
+</body></html>

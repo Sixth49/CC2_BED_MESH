@@ -8,6 +8,8 @@ venv/
 build/
 tools/
 versions/
+rust/target/
+/cc2-bed-mesh-sniffer/
 
 # Keep the ready-to-run application, but not other distribution data
 dist/*
