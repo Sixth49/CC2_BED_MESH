@@ -1,16 +1,20 @@
-## Summary
+## Краткое описание / Summary
+
+Опишите изменение и результат, заметный пользователю.
 
 Describe the change and the user-visible result.
 
-## Validation
+## Проверка / Validation
 
 - [ ] `cargo fmt --check`
 - [ ] `cargo clippy --all-targets --all-features -- -D warnings`
 - [ ] `cargo test`
 - [ ] `cargo build --release`
-- [ ] Updated both README versions and relevant documentation, if needed
-- [ ] Updated affected screenshots, if the interface changed
+- [ ] Обновлены обе языковые версии документации / Updated both language versions and relevant documentation
+- [ ] Обновлены затронутые скриншоты / Updated affected screenshots
 
-## Notes
+## Примечания / Notes
+
+Перечислите ограничения, совместимость и проверки, которые не выполнялись.
 
 List limitations, compatibility considerations and any testing that was not performed.

@@ -1,0 +1,28 @@
+# Changelog
+
+The project uses [Semantic Versioning](https://semver.org/).
+
+## [2.4.1] — 2026-12-09
+
+### Added
+
+- Native Rust Windows application with MQTT capture and map building in one process.
+- Automatic leveling with 11 × 11 and 4 × 4 grids, bed temperature and soak time.
+- Automatic completion after receiving a complete stable mesh and the printer returning to an idle state.
+- Interactive 3D surface and heatmap, absolute-Z, relative and untilted-shape modes.
+- Comparison of two measurements with point-by-point differences and separate maps.
+- Plane, shape and suspicious-point assessment without changing source values.
+- CSV, JSON, PNG and HTML export, plus reuse of existing results.
+- Printer profiles with password encryption through Windows DPAPI.
+- Dump sorting and renaming, and readable automatic names for new measurements.
+- Remaining-time estimation based on completed measurements and soak time.
+- Reference and regression tests for mesh recovery and geometry.
+
+### Changed
+
+- Comparison opens in absolute-Z mode by default.
+- The 3D map and heatmap heights are aligned.
+- **Новый замер** is the initial application page; the separate overview screen was removed.
+- The repository was prepared as a standalone Rust project with documentation and an EXE release.
+
+[2.4.1]: https://github.com/Sixth49/CC2_BED_MESH/releases/tag/v2.4.1

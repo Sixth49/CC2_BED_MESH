@@ -1,48 +1,49 @@
-name: Bug report
-description: Report a reproducible problem with CC2 Bed Mesh
-title: "[Bug] "
+name: Сообщение об ошибке / Bug report
+description: Сообщьте о воспроизводимой проблеме / Report a reproducible problem
+title: "[Ошибка] / [Bug] "
 labels: [bug]
 body:
   - type: markdown
     attributes:
       value: |
-        Do not attach printer passwords, tokens or unreviewed settings files. Review captures and logs before sharing them.
+        Не прикладывайте пароли, токены и непроверенные файлы настроек. Перед отправкой проверьте дампы и журналы.
+        Do not attach passwords, tokens or unreviewed settings files. Review captures and logs before sharing them.
   - type: input
     id: version
     attributes:
-      label: Application version
+      label: Версия приложения / Application version
       placeholder: 2.4.1
     validations:
       required: true
   - type: textarea
     id: environment
     attributes:
-      label: Environment
-      description: Windows version, printer firmware and selected grid.
+      label: Окружение / Environment
+      description: Версия Windows, прошивка принтера и выбранная сетка. / Windows version, printer firmware and selected grid.
     validations:
       required: true
   - type: textarea
     id: reproduction
     attributes:
-      label: Steps to reproduce
-      description: List the exact actions needed to reproduce the problem.
+      label: Шаги воспроизведения / Steps to reproduce
+      description: Перечислите точные действия для воспроизведения. / List the exact actions needed to reproduce the problem.
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
-      label: Expected behavior
+      label: Ожидаемое поведение / Expected behavior
     validations:
       required: true
   - type: textarea
     id: actual
     attributes:
-      label: Actual behavior
-      description: Include relevant error text without credentials.
+      label: Фактическое поведение / Actual behavior
+      description: Включите текст ошибки без конфиденциальных данных. / Include relevant error text without credentials.
     validations:
       required: true
   - type: textarea
     id: evidence
     attributes:
-      label: Additional evidence
-      description: Screenshots, logs or capture metadata that help diagnose the issue.
+      label: Дополнительные сведения / Additional evidence
+      description: Скриншоты, журналы или метаданные записи. / Screenshots, logs or capture metadata.

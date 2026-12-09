@@ -1,24 +1,24 @@
-name: Feature request
-description: Suggest a focused improvement for CC2 Bed Mesh
-title: "[Feature] "
+name: Предложение функции / Feature request
+description: Предложите сфокусированное улучшение / Suggest a focused improvement
+title: "[Функция] / [Feature] "
 labels: [enhancement]
 body:
   - type: textarea
     id: problem
     attributes:
-      label: Problem or use case
-      description: What are you trying to accomplish, and what currently prevents it?
+      label: Проблема или сценарий использования / Problem or use case
+      description: Что вы пытаетесь сделать и что сейчас мешает? / What are you trying to accomplish, and what currently prevents it?
     validations:
       required: true
   - type: textarea
     id: proposal
     attributes:
-      label: Proposed behavior
-      description: Describe the expected user-visible result.
+      label: Предлагаемое поведение / Proposed behavior
+      description: Опишите ожидаемый результат для пользователя. / Describe the expected user-visible result.
     validations:
       required: true
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives considered
-      description: Describe any workarounds or alternative solutions.
+      label: Рассмотренные альтернативы / Alternatives considered
+      description: Опишите обходные пути или другие решения. / Describe any workarounds or alternative solutions.

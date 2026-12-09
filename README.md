@@ -91,6 +91,16 @@ cargo build --release
 - [Участие в разработке](CONTRIBUTING.md)
 - [Безопасность](SECURITY.md)
 
+## Английские версии
+
+- [Installation](docs/INSTALLATION.en.md)
+- [Usage and reports](docs/USAGE.en.md)
+- [Architecture](docs/ARCHITECTURE.en.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.en.md)
+- [Changelog](CHANGELOG.en.md)
+- [Contributing](CONTRIBUTING.en.md)
+- [Security](SECURITY.en.md)
+
 ## Статус проекта
 
 Это независимый инструмент сообщества, а не официальное программное обеспечение Elegoo. Текущий релиз — нативное приложение на Rust для Windows. Анализ сетки проверяется эталонными и регрессионными тестами.

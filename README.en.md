@@ -83,13 +83,13 @@ Do not publish `settings.json`, captures or logs without reviewing them: they ca
 
 ## Documentation
 
-- [Installation](docs/INSTALLATION.md)
-- [Usage and reports](docs/USAGE.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Troubleshooting](docs/TROUBLESHOOTING.md)
-- [Changelog](CHANGELOG.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security](SECURITY.md)
+- [Installation](docs/INSTALLATION.en.md)
+- [Usage and reports](docs/USAGE.en.md)
+- [Architecture](docs/ARCHITECTURE.en.md)
+- [Troubleshooting](docs/TROUBLESHOOTING.en.md)
+- [Changelog](CHANGELOG.en.md)
+- [Contributing](CONTRIBUTING.en.md)
+- [Security](SECURITY.en.md)
 
 ## Project status
 
