@@ -95,6 +95,10 @@ Do not publish `settings.json`, captures or logs without reviewing them: they ca
 
 This is an independent community tool, not official Elegoo software. The current release is a native Rust application for Windows. The analysis pipeline is covered by reference-grid and regression tests.
 
+## Origin
+
+CC2 Bed Mesh is based on [cc2-bed-mesh-sniffer](https://github.com/Sixth49/cc2-bed-mesh-sniffer), the earlier Python version for bed-map capture and analysis.
+
 ## License
 
 Distributed under the [MIT License](LICENSE).
