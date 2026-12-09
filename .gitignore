@@ -11,9 +11,8 @@ versions/
 rust/target/
 /cc2-bed-mesh-sniffer/
 
-# Keep the ready-to-run application, but not other distribution data
+# Release binaries are distributed through GitHub Releases
 dist/*
-!dist/CC2-Bed-Mesh.exe
 
 # Local application data and credentials
 settings.json
