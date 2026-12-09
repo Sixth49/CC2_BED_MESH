@@ -1,71 +1,71 @@
 <div align="center">
-  <img src="assets/cc2-bed-mesh-icon.png" width="76" alt="CC2 Bed Mesh logo">
+  <img src="assets/cc2-bed-mesh-icon.png" width="76" alt="Логотип CC2 Bed Mesh">
 
   # CC2 Bed Mesh
 
-  **Bed mesh recording, visualization and comparison for Elegoo Centauri Carbon 2**
+  **Запись, визуализация и сравнение карт стола Elegoo Centauri Carbon 2**
 
-  Capture the printer's auto-leveling data over MQTT and turn it into an interactive 3D surface, a heatmap and a repeatable measurement report — in one Windows application.
+  Записывает данные автовыравнивания по MQTT и превращает их в интерактивную 3D-поверхность, тепловую карту и повторно используемый отчёт — в одном приложении для Windows.
 
-  [Русская версия](README.ru.md)
+  [English version](README.en.md)
 
-  [![Release](https://img.shields.io/badge/release-2.4.1-6ea8fe)](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)
+  [![Релиз](https://img.shields.io/badge/release-2.4.1-6ea8fe)](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)
   [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)
   [![Rust](https://img.shields.io/badge/Rust-stable-orange)](rust/Cargo.toml)
-  [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+  [![Лицензия](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-  **[Download for Windows](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)** · [Quick start](#quick-start) · [Documentation](#documentation)
+  **[Скачать для Windows](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)** · [Быстрый старт](#быстрый-старт) · [Документация](#документация)
 
-  <img src="assets/screenshots/bed-mesh-overview.png" alt="CC2 Bed Mesh showing a real 3D bed surface and heatmap">
+  <img src="assets/screenshots/bed-mesh-overview.png" alt="Реальная 3D-карта стола и тепловая карта в CC2 Bed Mesh">
 </div>
 
-## Why CC2 Bed Mesh
+## Зачем нужен CC2 Bed Mesh
 
-The printer does not expose its measured mesh as one convenient document. CC2 Bed Mesh records the coordinate stream during auto-leveling, identifies bed contacts, rejects service movements and builds a usable map without requiring Python or a separate analysis script.
+Принтер не отдаёт измеренную сетку одним удобным документом. CC2 Bed Mesh записывает поток координат во время автовыравнивания, находит касания стола, отбрасывает служебные перемещения и строит карту без Python и отдельных аналитических скриптов.
 
-The application is intended for CC2 owners who want to inspect bed geometry, compare repeat measurements and keep the original capture for later analysis.
+Приложение предназначено для владельцев CC2, которые хотят изучать геометрию стола, сравнивать повторные замеры и сохранять исходные записи для последующего анализа.
 
-## Features
+## Возможности
 
-- **Automatic or manual capture** — start leveling from the application or from the printer screen.
-- **11 × 11 and 4 × 4 grids** — a full 121-point mesh or a faster 16-point diagnostic run.
-- **Controlled warm-up** — configurable bed temperature and soak time.
-- **Interactive maps** — rotate and zoom the 3D surface; inspect every heatmap cell.
-- **Three views** — absolute Z, deviation from the mean, and shape with the fitted tilt removed.
-- **Measurement comparison** — separate maps and point-by-point “second − first” differences.
-- **Local reports** — CSV, JSON, PNG and interactive HTML output.
-- **Multiple printer profiles** — optional password encryption with Windows DPAPI.
+- **Автоматическая и ручная запись** — запуск выравнивания из приложения или с экрана принтера.
+- **Сетки 11 × 11 и 4 × 4** — полный замер на 121 точку или быстрая диагностика на 16 точек.
+- **Контроль прогрева** — настройка температуры стола и выдержки после нагрева.
+- **Интерактивные карты** — вращение и масштабирование 3D-поверхности, значения в каждой ячейке.
+- **Три представления** — абсолютные Z, отклонение от среднего и форма без наклонной плоскости.
+- **Сравнение замеров** — отдельные карты и поточечная разница «второй − первый».
+- **Локальные отчёты** — CSV, JSON, PNG и интерактивные HTML-карты.
+- **Несколько профилей** — необязательное шифрование паролей средствами Windows DPAPI.
 
-## See it in use
+## Как выглядит сравнение
 
-![Two real measurements compared side by side](assets/screenshots/measurement-comparison.png)
+![Сравнение двух реальных замеров](assets/screenshots/measurement-comparison.png)
 
-Comparison opens in **Absolute Z** mode by default. Every map retains its source values; suspicious points are flagged rather than silently corrected.
+Сравнение по умолчанию открывается в режиме **«Абсолютные Z»**. Исходные значения сохраняются: подозрительные точки отмечаются, но не исправляются автоматически.
 
-## Quick start
+## Быстрый старт
 
-### Requirements
+### Требования
 
-- 64-bit Windows 10 or 11.
-- Elegoo Centauri Carbon 2 connected to the same local network.
-- **LAN Only Mode** enabled on the printer: `Settings → Network → LAN Only Mode → ON`.
-- The printer IP address and LAN password.
+- 64-разрядная Windows 10 или 11.
+- Elegoo Centauri Carbon 2 в одной локальной сети с компьютером.
+- На принтере включён **LAN Only Mode**: `Settings → Network → LAN Only Mode → ON`.
+- IP-адрес и пароль LAN-режима принтера.
 
-### Run the application
+### Запуск приложения
 
-1. Download **`CC2-Bed-Mesh.exe`** from the [latest release](https://github.com/Sixth49/CC2_BED_MESH/releases/latest).
-2. Place it in a separate writable folder and run it. Python and additional runtimes are not required.
-3. Open **Новый замер**, select a saved printer or enter its IP address and password, then connect.
-4. Choose the grid, temperature and soak time. Click **Запустить выравнивание и запись** and confirm.
-5. Wait for the complete grid. The application can stop recording automatically and build the map.
+1. Скачайте **`CC2-Bed-Mesh.exe`** из [последнего релиза](https://github.com/Sixth49/CC2_BED_MESH/releases/latest).
+2. Поместите файл в отдельную папку с разрешением на запись и запустите его. Python и дополнительные среды выполнения не нужны.
+3. Откройте **«Новый замер»**, выберите сохранённый принтер или введите IP и пароль, затем подключитесь.
+4. Выберите сетку, температуру и выдержку. Нажмите **«Запустить выравнивание и запись»** и подтвердите запуск.
+5. Дождитесь полной сетки. Приложение может автоматически завершить запись и построить карту.
 
-To start leveling on the printer instead, choose **Только запись вручную** before starting it from the printer screen.
+Чтобы запустить выравнивание с экрана принтера, предварительно выберите **«Только запись вручную»**.
 
-> **Safety:** remove models and foreign objects from the bed before leveling. Cancelling capture does not stop the printer's physical calibration or heating. A standard 11 × 11 run updates the printer's saved `default` mesh; the 4 × 4 diagnostic run does not.
+> **Безопасность:** перед выравниванием уберите модели и посторонние предметы со стола. Отмена записи не останавливает физическую калибровку и нагрев. Стандартный замер 11 × 11 обновляет сохранённую карту `default` в принтере; диагностический замер 4 × 4 — нет.
 
-### Build from source
+### Сборка из исходников
 
-Install stable Rust for `x86_64-pc-windows-msvc` and Visual Studio Build Tools with the C++ desktop workload. Then run:
+Установите стабильный Rust для `x86_64-pc-windows-msvc` и Visual Studio Build Tools с компонентом «Разработка классических приложений на C++». Выполните:
 
 ```bat
 cd rust
@@ -73,28 +73,28 @@ cargo test
 cargo build --release
 ```
 
-The executable is created at `rust\target\release\cc2-bed-mesh.exe`.
+Готовый файл появится в `rust\target\release\cc2-bed-mesh.exe`.
 
-## Data and privacy
+## Данные и конфиденциальность
 
-The application creates `dumps/`, `results/`, `logs/` and optional profile data next to the EXE. Captures remain available for later analysis and receive readable names containing the date, time and known measurement parameters.
+Рядом с EXE приложение создаёт `dumps/`, `results/`, `logs/` и необязательные данные профилей. Исходные дампы остаются доступными для повторного анализа и получают понятные названия с датой, временем и известными параметрами замера.
 
-Do not publish `settings.json`, captures or logs without reviewing them: they can contain device and local-network details. Profile passwords are encrypted with Windows DPAPI when profile saving is enabled.
+Не публикуйте `settings.json`, дампы и журналы без проверки: они могут содержать сведения об устройстве и локальной сети. При включённом сохранении профиля пароль шифруется средствами Windows DPAPI.
 
-## Documentation
+## Документация
 
-- [Installation](docs/INSTALLATION.md)
-- [Usage and reports](docs/USAGE.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Troubleshooting](docs/TROUBLESHOOTING.md)
-- [Changelog](CHANGELOG.md)
-- [Contributing](CONTRIBUTING.md)
-- [Security](SECURITY.md)
+- [Установка](docs/INSTALLATION.md)
+- [Использование и отчёты](docs/USAGE.md)
+- [Архитектура](docs/ARCHITECTURE.md)
+- [Диагностика проблем](docs/TROUBLESHOOTING.md)
+- [История изменений](CHANGELOG.md)
+- [Участие в разработке](CONTRIBUTING.md)
+- [Безопасность](SECURITY.md)
 
-## Project status
+## Статус проекта
 
-This is an independent community tool, not official Elegoo software. The current release is a native Rust application for Windows. The analysis pipeline is covered by reference-grid and regression tests.
+Это независимый инструмент сообщества, а не официальное программное обеспечение Elegoo. Текущий релиз — нативное приложение на Rust для Windows. Анализ сетки проверяется эталонными и регрессионными тестами.
 
-## License
+## Лицензия
 
-Distributed under the [MIT License](LICENSE).
+Проект распространяется по [лицензии MIT](LICENSE).
