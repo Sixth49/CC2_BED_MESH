@@ -30,7 +30,7 @@ The application is intended for CC2 owners who want to inspect bed geometry, com
 - **Automatic or manual capture** — start leveling from the application or from the printer screen.
 - **11 × 11 and 4 × 4 grids** — a full 121-point mesh or a faster 16-point diagnostic run.
 - **Controlled warm-up** — configurable bed temperature and soak time.
-- **Interactive maps** — rotate and zoom the 3D surface; zoom, pan and inspect every heatmap cell. The layout scales to the display and the window opens maximized on smaller screens.
+- **Interactive maps** — rotate and zoom the 3D surface; zoom, pan and inspect every heatmap cell. Larger displays keep the interface size and show more of the map; smaller ones scale down and open maximized.
 - **Three views** — absolute Z, deviation from the mean, and shape with the fitted tilt removed.
 - **Measurement comparison** — separate maps and point-by-point “second − first” differences.
 - **Local reports** — CSV, JSON, PNG and interactive HTML output.

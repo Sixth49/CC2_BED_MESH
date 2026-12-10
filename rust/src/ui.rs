@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BACKGROUND: Color32 = Color32::from_rgb(11, 13, 16);
 const SIDEBAR: Color32 = Color32::from_rgb(15, 18, 23);
@@ -39,11 +39,21 @@ const FONT_SECTION: f32 = 18.0;
 const FONT_PAGE: f32 = 26.0;
 const BUTTON_HEIGHT: f32 = 36.0;
 const FORM_WIDTH: f32 = 520.0;
-/// Interface was designed against a 2560 × 1440 desktop, so other display
-/// sizes scale the whole point-based layout proportionally.
+/// The interface is designed against a 2560 × 1440 desktop. Larger displays get
+/// more room rather than larger text, like any ordinary Windows application;
+/// only smaller displays shrink the layout so that everything still fits.
 const DESIGN_SIZE: Vec2 = Vec2::new(2560.0, 1440.0);
 const MIN_UI_SCALE: f32 = 0.8;
-const MAX_UI_SCALE: f32 = 1.4;
+/// Never enlarge beyond 100 %: a bigger monitor must show more content, not the
+/// same content rendered larger. The operating system already handles real DPI
+/// scaling through `pixels_per_point`.
+const MAX_UI_SCALE: f32 = 1.0;
+/// How long a display report must stay unchanged before the adaptive scale is
+/// applied. Crossing the border between two monitors of different resolution
+/// makes the window be reported on the first and then on the second display
+/// again, so applying a scale on every report would flip the interface back and
+/// forth and blink. Waiting out a short unstable interval breaks that loop.
+const SCALE_SETTLE: Duration = Duration::from_millis(400);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
@@ -153,6 +163,18 @@ struct Cc2App {
     /// Zoom factor that the adaptive scaling applied last; used to detect a
     /// manual zoom (Ctrl +/−) that must not be overridden.
     ui_scale: Option<((i32, i32), f32)>,
+    /// Display size reported on the latest frame and when that report started.
+    /// A scale is applied only after the display settles, so that moving the
+    /// window between two monitors does not flip the interface.
+    display_candidate: Option<(i32, i32)>,
+    display_since: Option<Instant>,
+    /// Zoom factor observed on the previous frame. `monitor_size` is reported in
+    /// points divided by the zoom that was active when it was measured, which is
+    /// one frame behind the zoom in the current input; remembering the previous
+    /// zoom is what makes the physical resolution calculation exact.
+    prev_zoom: f32,
+    /// Whether maximization was already requested for the current display.
+    maximize_requested: bool,
 }
 
 impl Cc2App {
@@ -214,6 +236,10 @@ impl Cc2App {
             confirm_delete_profile: false,
             confirm_auto_leveling: false,
             ui_scale: None,
+            display_candidate: None,
+            display_since: None,
+            prev_zoom: 1.0,
+            maximize_requested: false,
         }
     }
 
@@ -222,31 +248,68 @@ impl Cc2App {
         Ok(())
     }
 
-    /// The layout is designed for a 2560 × 1440 desktop. On other displays the
-    /// whole point-based interface is scaled proportionally, so that text,
-    /// paddings and map sizes keep the same relative proportions.
+    /// The layout is designed for a 2560 × 1440 desktop. On smaller displays the
+    /// whole point-based interface is scaled down proportionally so that text,
+    /// paddings and map sizes still fit; larger displays keep the design size and
+    /// simply show more of the map and table.
     fn apply_adaptive_scale(&mut self, ctx: &egui::Context) {
-        let (monitor, ppp, maximized) = ctx.input(|input| {
+        let (monitor, ppp, native_ppp, maximized) = ctx.input(|input| {
             (
                 input.viewport().monitor_size,
                 input.pixels_per_point,
+                input.viewport().native_pixels_per_point,
                 input.viewport().maximized.unwrap_or(false),
             )
         });
         let Some(monitor) = monitor else {
             return;
         };
-        if monitor.x < 1.0 || monitor.y < 1.0 {
+        if monitor.x < 1.0 || monitor.y < 1.0 || !ppp.is_finite() || ppp <= 0.0 {
             return;
         }
-        // `monitor_size` is reported in points with the interface scale applied,
-        // so multiplying it by `pixels_per_point` yields the physical size of the
-        // display. That product stays constant while the scale changes.
-        let physical = monitor * ppp;
-        let key = (physical.x.round() as i32, physical.y.round() as i32);
+        // `monitor_size` is reported in points divided by the zoom factor that
+        // was active when egui measured the monitor, and that measurement is one
+        // frame older than the `pixels_per_point` in this input. Multiplying the
+        // report by the current zoom therefore gives a wrong physical size, the
+        // next frame computes a different scale, and the interface chases itself
+        // and blinks. Combining the previous frame's zoom with the stable native
+        // (OS) factor recovers the real physical size exactly.
+        let zoom = ctx.zoom_factor();
+        let native = native_ppp
+            .filter(|factor| factor.is_finite() && *factor > 0.0)
+            .unwrap_or_else(|| ppp / zoom.max(f32::EPSILON));
+        let physical = monitor * (self.prev_zoom * native);
+        self.prev_zoom = zoom;
+        // Quantize the key so float noise from the DPI transition cannot make
+        // two nearly equal displays look like different ones.
+        let key = (
+            (physical.x.round() as i32) & !7,
+            (physical.y.round() as i32) & !7,
+        );
         let scale = (physical.x / DESIGN_SIZE.x)
             .min(physical.y / DESIGN_SIZE.y)
             .clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        // Moving the window across the border of two monitors, or changing the
+        // resolution, reports the new display for a frame or two and then the
+        // old one again. Wait until the report stops changing before applying a
+        // scale, so the interface cannot alternate between two zoom factors.
+        let now = Instant::now();
+        if self.display_candidate != Some(key) {
+            self.display_candidate = Some(key);
+            self.display_since = Some(now);
+            self.maximize_requested = false;
+        }
+        let settled = self
+            .display_since
+            .map(|since| now.duration_since(since) >= SCALE_SETTLE)
+            .unwrap_or(false);
+        if !settled {
+            // Ask for one deferred frame instead of spinning on `request_repaint`:
+            // a continuous repaint loop during the settle interval looks exactly
+            // like the blinking this is meant to remove.
+            ctx.request_repaint_after(SCALE_SETTLE / 4);
+            return;
+        }
         // Recompute only when the display changes, so a manual interface zoom
         // (Ctrl +/−) made by the user is preserved.
         if self.ui_scale == Some((key, scale)) {
@@ -257,8 +320,14 @@ impl Cc2App {
             ctx.set_zoom_factor(scale);
         }
         // The window is laid out for 2560 × 1440; on smaller displays open it
-        // maximized so the layout keeps room for the maps.
-        if !maximized && (physical.x < DESIGN_SIZE.x || physical.y < DESIGN_SIZE.y) {
+        // maximized so the layout keeps room for the maps. The command is sent
+        // once per display, otherwise a display that keeps reporting an
+        // unmaximized window would toggle it on every frame.
+        if !maximized
+            && !self.maximize_requested
+            && (physical.x < DESIGN_SIZE.x || physical.y < DESIGN_SIZE.y)
+        {
+            self.maximize_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
     }

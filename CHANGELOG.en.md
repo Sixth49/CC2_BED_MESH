@@ -9,11 +9,13 @@ The project uses [Semantic Versioning](https://semver.org/).
 - Heatmap zoom and pan with the mouse wheel and dragging, reset by double-click or the **Сбросить камеру** button.
 - Heatmap cell labels adapt their size and format to the window, so values stay readable below 2K; exact X, Y and Z appear on hover.
 - The interface scales proportionally to the display resolution against a 2560 × 1440 design size; the window opens maximized on smaller screens.
+- Displays larger than 2560 × 1440 keep the design size: buttons and text are not enlarged, and the extra room goes to the map and table.
 
 ### Fixed
 
 - Panning a zoomed heatmap no longer drifts into empty space: movement is clamped to the map edges and keeps the grabbed point under the cursor.
 - The mouse wheel scrolls the page when the heatmap or 3D surface zoom is already at its limit.
+- The window no longer blinks when moved between monitors of different resolution or when the resolution changes: the scale is applied once the display settles, and the monitor's physical size is computed without a one-frame error.
 
 ## [2.4.1] — 2026-12-09
 

@@ -24,7 +24,7 @@ Click **Только запись вручную**, then start auto-leveling fro
 - Zoom the heatmap with the mouse wheel, pan by dragging, and reset with a double-click or the **Сбросить камеру** button.
 - A zoomed heatmap pans only within its own edges, so no empty space appears around it.
 - Cell labels adapt their size to the window; when the map is small the colours remain and the exact values appear on hover.
-- The interface targets 2560 × 1440 and scales proportionally to other resolutions; the window opens maximized on smaller screens.
+- The interface targets 2560 × 1440: smaller screens scale it down proportionally, while larger screens keep the button and text size and show more of the map and table; the window opens maximized on smaller screens.
 - **Абсолютные Z** shows source coordinates, not the machine zero.
 - **Относительно среднего** subtracts the measurement mean.
 - **Форма без наклона** is the residual after subtracting the fitted tilt plane.
