@@ -126,23 +126,64 @@ impl Camera {
     }
 }
 
-pub fn show_pair(ui: &mut egui::Ui, data: &MeshData, camera: &mut Camera, relative: bool) {
-    let wide = ui.available_width() >= 820.0;
-    if wide {
-        ui.columns(2, |columns| {
-            show_3d(&mut columns[0], data, camera, relative, None);
-            show_heatmap(&mut columns[1], data, relative);
-        });
-    } else {
-        show_3d(ui, data, camera, relative, None);
-        show_heatmap(ui, data, relative);
+#[derive(Clone, Debug)]
+pub struct HeatmapView {
+    zoom: f32,
+    pan: Vec2,
+    /// Pan at the moment the current drag started; keeps dragging anchored to
+    /// the grab point even when the pan limit is reached.
+    drag_start_pan: Option<Vec2>,
+}
+
+impl Default for HeatmapView {
+    fn default() -> Self {
+        Self {
+            zoom: 1.0,
+            pan: Vec2::ZERO,
+            drag_start_pan: None,
+        }
     }
 }
 
-fn plot_size(ui: &egui::Ui) -> Vec2 {
+impl HeatmapView {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn drag_to(&mut self, total: Vec2, limit: Vec2) {
+        let start = *self.drag_start_pan.get_or_insert(self.pan);
+        self.pan = (start + total).clamp(-limit, limit);
+    }
+}
+
+pub fn show_pair(
+    ui: &mut egui::Ui,
+    data: &MeshData,
+    camera: &mut Camera,
+    heatmap: &mut HeatmapView,
+    relative: bool,
+) {
+    let width = ui.available_width();
+    let wide = width >= 820.0;
+    if wide {
+        let column_width = ((width - ui.spacing().item_spacing.x) * 0.5).max(200.0);
+        let height = column_width.clamp(380.0, 535.0);
+        ui.columns(2, |columns| {
+            show_3d(&mut columns[0], data, camera, relative, None, Some(height));
+            show_heatmap(&mut columns[1], data, heatmap, relative, Some(height));
+        });
+    } else {
+        show_3d(ui, data, camera, relative, None, None);
+        show_heatmap(ui, data, heatmap, relative, None);
+    }
+}
+
+fn plot_size(ui: &egui::Ui, height: Option<f32>) -> Vec2 {
     Vec2::new(
         ui.available_width(),
-        ui.available_height().clamp(340.0, 520.0),
+        height
+            .unwrap_or_else(|| ui.available_height().clamp(340.0, 520.0))
+            .clamp(340.0, 520.0),
     )
 }
 
@@ -152,10 +193,11 @@ pub fn show_3d(
     camera: &mut Camera,
     relative: bool,
     opacity: Option<f32>,
+    height: Option<f32>,
 ) {
     let values = data.values(relative);
     let opacity = opacity.unwrap_or(1.0);
-    let size = plot_size(ui);
+    let size = plot_size(ui, height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 12.0, Color32::from_rgb(12, 18, 27));
@@ -174,7 +216,12 @@ pub fn show_3d(
     if response.hovered() {
         let scroll = ui.ctx().input(|input| input.smooth_scroll_delta.y);
         if scroll.abs() > 0.01 {
-            camera.zoom = (camera.zoom * (1.0 + scroll * 0.0015)).clamp(0.45, 2.8);
+            let zoom = (camera.zoom * (1.0 + scroll * 0.0015)).clamp(0.45, 2.8);
+            if (zoom - camera.zoom).abs() > 1e-4 {
+                camera.zoom = zoom;
+                ui.ctx()
+                    .input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+            }
         }
     }
 
@@ -377,11 +424,22 @@ fn draw_surface(
     );
 }
 
-pub fn show_heatmap(ui: &mut egui::Ui, data: &MeshData, relative: bool) {
+const HEATMAP_MIN_ZOOM: f32 = 1.0;
+const HEATMAP_MAX_ZOOM: f32 = 8.0;
+const HEATMAP_MIN_LABEL: f32 = 7.5;
+const HEATMAP_MAX_LABEL: f32 = 13.0;
+
+pub fn show_heatmap(
+    ui: &mut egui::Ui,
+    data: &MeshData,
+    view: &mut HeatmapView,
+    relative: bool,
+    height: Option<f32>,
+) {
     let values = data.values(relative);
     let stats = MeshData::stats_for_values(values);
-    let size = plot_size(ui);
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let size = plot_size(ui, height);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 12.0, Color32::from_rgb(12, 18, 27));
     painter.rect_stroke(
@@ -390,77 +448,202 @@ pub fn show_heatmap(ui: &mut egui::Ui, data: &MeshData, relative: bool) {
         Stroke::new(1.0_f32, Color32::from_rgb(35, 49, 66)),
         egui::StrokeKind::Inside,
     );
-    let side = (rect.width() - 110.0).min(rect.height() - 130.0).max(100.0);
-    let origin = Pos2::new(rect.center().x - side * 0.5 + 14.0, rect.top() + 40.0);
-    let cw = side / data.xs.len() as f32;
-    let ch = side / data.ys.len() as f32;
-    let font_size = (cw.min(ch) * 0.27).clamp(8.0, 12.0);
+
+    let area = Rect::from_min_max(
+        rect.min + Vec2::new(46.0, 30.0),
+        rect.max - Vec2::new(40.0, 56.0),
+    );
+    let side = area.width().min(area.height()).max(80.0);
+    let center = area.center();
+    let nx = data.xs.len();
+    let ny = data.ys.len();
+
+    if response.double_clicked() {
+        view.reset();
+    }
+    if response.hovered() {
+        let scroll = ui.ctx().input(|input| input.smooth_scroll_delta.y);
+        if scroll.abs() > 0.01 {
+            let old = view.zoom;
+            let new = (old * (1.0 + scroll * 0.0018)).clamp(HEATMAP_MIN_ZOOM, HEATMAP_MAX_ZOOM);
+            if (new - old).abs() > 1e-6 {
+                // Keep the cell under the pointer in place while the map grows or shrinks.
+                if let Some(pointer) = response.hover_pos() {
+                    let anchor = pointer - center;
+                    view.pan = anchor - (new / old) * (anchor - view.pan);
+                }
+                view.zoom = new;
+                ui.ctx()
+                    .input_mut(|input| input.smooth_scroll_delta.y = 0.0);
+            }
+        }
+    }
+    if view.zoom <= HEATMAP_MIN_ZOOM + 1e-4 {
+        view.zoom = HEATMAP_MIN_ZOOM;
+        view.pan = Vec2::ZERO;
+    }
+    // The map is centered in the plot area, so panning is only allowed by the
+    // amount the zoomed map overflows each edge. This keeps the map filled edge
+    // to edge instead of letting it drift into the empty background.
+    let map_size = side * view.zoom;
+    let limit = Vec2::new(
+        ((map_size - area.width()) * 0.5).max(0.0),
+        ((map_size - area.height()) * 0.5).max(0.0),
+    );
+    if response.dragged() {
+        // Anchor the drag to the point where it started, so that the map does
+        // not drift away from the cursor after reaching the pan limit.
+        let total = response.total_drag_delta().unwrap_or_default();
+        view.drag_to(total, limit);
+    } else {
+        view.drag_start_pan = None;
+        view.pan = view.pan.clamp(-limit, limit);
+    }
+
+    let origin = center - Vec2::splat(map_size * 0.5) + view.pan;
+    let cw = map_size / nx as f32;
+    let ch = map_size / ny as f32;
+    let cells = painter.with_clip_rect(area.expand(0.5));
+
+    let labels = values
+        .iter()
+        .map(|row| row.iter().map(|z| format!("{z:.3}")).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let compact_labels = values
+        .iter()
+        .map(|row| {
+            row.iter()
+                .map(|z| {
+                    let text = format!("{z:+.2}");
+                    let text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
+                    if text == "-0" || text == "+0" {
+                        "0".to_owned()
+                    } else {
+                        text
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    let widest = labels
+        .iter()
+        .flatten()
+        .max_by_key(|text| text.chars().count());
+    let reference_width = widest.map_or(0.0, |text| {
+        painter
+            .layout_no_wrap(text.clone(), FontId::proportional(HEATMAP_MAX_LABEL), TEXT)
+            .size()
+            .x
+    });
+    let cell_min = cw.min(ch);
+    let mut font_size = if reference_width > 0.0 {
+        (HEATMAP_MAX_LABEL * (cell_min - 5.0) / reference_width).min(HEATMAP_MAX_LABEL)
+    } else {
+        HEATMAP_MAX_LABEL
+    };
+    let mut compact = false;
+    if font_size < HEATMAP_MIN_LABEL {
+        let compact_width = compact_labels
+            .iter()
+            .flatten()
+            .map(|text| {
+                painter
+                    .layout_no_wrap(text.clone(), FontId::proportional(10.0), TEXT)
+                    .size()
+                    .x
+            })
+            .fold(0.0_f32, f32::max);
+        if compact_width > 0.0 {
+            font_size = (10.0 * (cell_min - 4.0) / compact_width).min(10.0);
+            compact = font_size >= HEATMAP_MIN_LABEL;
+        }
+    }
+    let show_values = font_size >= HEATMAP_MIN_LABEL;
+    let labels: &[Vec<String>] = if compact { &compact_labels } else { &labels };
+
+    let tick_font = if cell_min < 24.0 { 9.0 } else { 10.0 };
+    let tick_step = |cell: f32| ((24.0 / cell).ceil() as usize).max(1);
+    let plot_left = origin.x.clamp(area.left(), area.right());
+    let plot_bottom = (origin.y + side * view.zoom).clamp(area.top(), area.bottom());
+
     for (row, y) in data.ys.iter().enumerate() {
+        let display_row = ny - 1 - row;
+        let row_top = origin.y + display_row as f32 * ch;
+        let row_visible = row_top + ch > area.top() && row_top < area.bottom();
         for (col, x) in data.xs.iter().enumerate() {
-            let display_row = data.ys.len() - 1 - row;
             let cell = Rect::from_min_size(
                 origin + Vec2::new(col as f32 * cw, display_row as f32 * ch),
                 Vec2::new(cw, ch),
             );
+            if !cell.intersects(area) {
+                continue;
+            }
             let z = values[row][col];
             let t = ((z - stats.min) / stats.peak_to_valley.max(1e-9)) as f32;
-            painter.rect_filled(cell, 0.0, height_color(t));
-            painter.rect_stroke(
+            cells.rect_filled(cell, 0.0, height_color(t));
+            cells.rect_stroke(
                 cell,
                 0.0,
                 Stroke::new(0.55_f32, Color32::from_rgb(80, 91, 105)),
                 egui::StrokeKind::Inside,
             );
-            painter.text(
-                cell.center(),
-                egui::Align2::CENTER_CENTER,
-                format!("{z:.3}"),
-                FontId::proportional(font_size),
-                Color32::from_rgb(8, 15, 24),
-            );
-            if display_row == data.ys.len() - 1 {
+            if show_values {
+                cells.text(
+                    cell.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &labels[row][col],
+                    FontId::proportional(font_size),
+                    Color32::from_rgb(8, 15, 24),
+                );
+            }
+            if col % tick_step(cw) == 0 {
                 painter.text(
-                    Pos2::new(cell.center().x, cell.bottom() + 13.0),
+                    Pos2::new(cell.center().x, plot_bottom + 12.0),
                     egui::Align2::CENTER_CENTER,
                     x.to_string(),
-                    FontId::proportional(10.0),
+                    FontId::proportional(tick_font),
                     MUTED,
                 );
             }
         }
-        let display_row = data.ys.len() - 1 - row;
-        painter.text(
-            Pos2::new(origin.x - 12.0, origin.y + (display_row as f32 + 0.5) * ch),
-            egui::Align2::RIGHT_CENTER,
-            y.to_string(),
-            FontId::proportional(10.0),
-            MUTED,
-        );
+        if row_visible && row % tick_step(ch) == 0 {
+            painter.text(
+                Pos2::new(plot_left - 9.0, row_top + ch * 0.5),
+                egui::Align2::RIGHT_CENTER,
+                y.to_string(),
+                FontId::proportional(tick_font),
+                MUTED,
+            );
+        }
     }
 
     let screw_color = Color32::from_rgb(255, 194, 82);
-    for (label, position, align) in [
+    let corner_labels = [
         (
             "RL",
-            Pos2::new(origin.x - 9.0, origin.y),
+            Pos2::new(origin.x, origin.y),
             egui::Align2::RIGHT_BOTTOM,
         ),
         (
             "RR",
-            Pos2::new(origin.x + side + 9.0, origin.y),
+            Pos2::new(origin.x + side * view.zoom, origin.y),
             egui::Align2::LEFT_BOTTOM,
         ),
         (
             "FL",
-            Pos2::new(origin.x - 9.0, origin.y + side),
+            Pos2::new(origin.x, origin.y + side * view.zoom),
             egui::Align2::RIGHT_TOP,
         ),
         (
             "FR",
-            Pos2::new(origin.x + side + 9.0, origin.y + side),
+            Pos2::new(origin.x + side * view.zoom, origin.y + side * view.zoom),
             egui::Align2::LEFT_TOP,
         ),
-    ] {
+    ];
+    for (label, position, align) in corner_labels {
+        if !area.expand(10.0).contains(position) {
+            continue;
+        }
         painter.text(
             position,
             align,
@@ -470,33 +653,126 @@ pub fn show_heatmap(ui: &mut egui::Ui, data: &MeshData, relative: bool) {
         );
     }
     painter.text(
-        Pos2::new(origin.x + side * 0.5, origin.y - 18.0),
-        egui::Align2::CENTER_CENTER,
-        "ЗАД",
-        FontId::proportional(11.0),
-        MUTED,
-    );
-    painter.text(
-        rect.left_top() + Vec2::new(14.0, 10.0),
+        rect.left_top() + Vec2::new(14.0, 9.0),
         egui::Align2::LEFT_TOP,
         "Y, мм · тепловая карта",
+        FontId::proportional(11.5),
+        MUTED,
+    );
+    let header_font = FontId::proportional(11.0);
+    let header_left = painter
+        .layout_no_wrap(
+            "Y, мм · тепловая карта".to_owned(),
+            FontId::proportional(11.5),
+            MUTED,
+        )
+        .size()
+        .x;
+    let header_right = if view.zoom > HEATMAP_MIN_ZOOM + 1e-3 {
+        let badge = format!("×{:.1}", view.zoom);
+        let width = painter
+            .layout_no_wrap(badge.clone(), header_font.clone(), MUTED)
+            .size()
+            .x;
+        painter.text(
+            rect.right_top() + Vec2::new(-14.0, 9.0),
+            egui::Align2::RIGHT_TOP,
+            badge,
+            header_font.clone(),
+            MUTED,
+        );
+        width
+    } else {
+        0.0
+    };
+    let show_back = rect.width() > header_left + header_right + 110.0;
+    if show_back {
+        painter.text(
+            Pos2::new(area.center().x, rect.top() + 9.0),
+            egui::Align2::CENTER_TOP,
+            "ЗАД",
+            header_font,
+            MUTED,
+        );
+    }
+    let hint = "колесо — масштаб · перетаскивание — сдвиг · двойной щелчок — сброс";
+    let hint_width = painter
+        .layout_no_wrap(hint.to_owned(), FontId::proportional(10.5), MUTED)
+        .size()
+        .x;
+    if rect.width() > hint_width + 40.0 {
+        painter.text(
+            rect.right_bottom() + Vec2::new(-14.0, -8.0),
+            egui::Align2::RIGHT_BOTTOM,
+            hint,
+            FontId::proportional(10.5),
+            MUTED,
+        );
+    } else if rect.width() > 260.0 {
+        painter.text(
+            rect.right_bottom() + Vec2::new(-14.0, -8.0),
+            egui::Align2::RIGHT_BOTTOM,
+            "колесо — масштаб",
+            FontId::proportional(10.5),
+            MUTED,
+        );
+    }
+    painter.text(
+        Pos2::new(area.center().x, rect.bottom() - 26.0),
+        egui::Align2::CENTER_CENTER,
+        "X, мм  ·  ↑  ДВЕРЦА · ПЕРЕД",
         FontId::proportional(12.0),
-        MUTED,
-    );
-    painter.text(
-        Pos2::new(origin.x + side * 0.5, origin.y + side + 30.0),
-        egui::Align2::CENTER_CENTER,
-        "X, мм",
-        FontId::proportional(11.0),
-        MUTED,
-    );
-    painter.text(
-        Pos2::new(origin.x + side * 0.5, origin.y + side + 50.0),
-        egui::Align2::CENTER_CENTER,
-        "↑  ДВЕРЦА · ПЕРЕД",
-        FontId::proportional(13.0),
         Color32::from_rgb(74, 172, 255),
     );
+
+    if let Some(pointer) = response.hover_pos() {
+        if area.contains(pointer) {
+            let col = ((pointer.x - origin.x) / cw).floor();
+            let display_row = ((pointer.y - origin.y) / ch).floor();
+            if col >= 0.0 && display_row >= 0.0 {
+                let (col, display_row) = (col as usize, display_row as usize);
+                if col < nx && display_row < ny {
+                    let row = ny - 1 - display_row;
+                    let cell = Rect::from_min_size(
+                        origin + Vec2::new(col as f32 * cw, display_row as f32 * ch),
+                        Vec2::new(cw, ch),
+                    );
+                    cells.rect_stroke(
+                        cell,
+                        0.0,
+                        Stroke::new(1.6_f32, Color32::WHITE),
+                        egui::StrokeKind::Inside,
+                    );
+                    let text = format!(
+                        "X {} · Y {}\nZ {:.4} мм",
+                        data.xs[col], data.ys[row], values[row][col]
+                    );
+                    let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), TEXT);
+                    let size = galley.size() + Vec2::new(18.0, 14.0);
+                    let mut min = pointer + Vec2::new(16.0, 16.0);
+                    if min.x + size.x > rect.right() - 6.0 {
+                        min.x = pointer.x - size.x - 10.0;
+                    }
+                    if min.y + size.y > rect.bottom() - 6.0 {
+                        min.y = pointer.y - size.y - 10.0;
+                    }
+                    let tooltip = Rect::from_min_size(min, size);
+                    painter.rect_filled(
+                        tooltip,
+                        7.0,
+                        Color32::from_rgba_unmultiplied(8, 13, 21, 242),
+                    );
+                    painter.rect_stroke(
+                        tooltip,
+                        7.0,
+                        Stroke::new(1.0_f32, GRID_LINE),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(tooltip.left_top() + Vec2::new(9.0, 7.0), galley, TEXT);
+                }
+            }
+        }
+    }
 }
 
 pub fn height_color(t: f32) -> Color32 {

@@ -9,7 +9,7 @@
 
   [Русская версия](README.md)
 
-  [![Release](https://img.shields.io/badge/release-2.4.1-6ea8fe)](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)
+  [![Release](https://img.shields.io/badge/release-2.5.0-6ea8fe)](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)
   [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)
   [![Rust](https://img.shields.io/badge/Rust-stable-orange)](rust/Cargo.toml)
   [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
@@ -30,7 +30,7 @@ The application is intended for CC2 owners who want to inspect bed geometry, com
 - **Automatic or manual capture** — start leveling from the application or from the printer screen.
 - **11 × 11 and 4 × 4 grids** — a full 121-point mesh or a faster 16-point diagnostic run.
 - **Controlled warm-up** — configurable bed temperature and soak time.
-- **Interactive maps** — rotate and zoom the 3D surface; inspect every heatmap cell.
+- **Interactive maps** — rotate and zoom the 3D surface; zoom, pan and inspect every heatmap cell. The layout scales to the display and the window opens maximized on smaller screens.
 - **Three views** — absolute Z, deviation from the mean, and shape with the fitted tilt removed.
 - **Measurement comparison** — separate maps and point-by-point “second − first” differences.
 - **Local reports** — CSV, JSON, PNG and interactive HTML output.

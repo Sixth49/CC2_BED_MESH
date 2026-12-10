@@ -2,6 +2,19 @@
 
 The project uses [Semantic Versioning](https://semver.org/).
 
+## [2.5.0] — 2026-12-10
+
+### Added
+
+- Heatmap zoom and pan with the mouse wheel and dragging, reset by double-click or the **Сбросить камеру** button.
+- Heatmap cell labels adapt their size and format to the window, so values stay readable below 2K; exact X, Y and Z appear on hover.
+- The interface scales proportionally to the display resolution against a 2560 × 1440 design size; the window opens maximized on smaller screens.
+
+### Fixed
+
+- Panning a zoomed heatmap no longer drifts into empty space: movement is clamped to the map edges and keeps the grabbed point under the cursor.
+- The mouse wheel scrolls the page when the heatmap or 3D surface zoom is already at its limit.
+
 ## [2.4.1] — 2026-12-09
 
 ### Added
@@ -25,4 +38,5 @@ The project uses [Semantic Versioning](https://semver.org/).
 - **Новый замер** is the initial application page; the separate overview screen was removed.
 - The repository was prepared as a standalone Rust project with documentation and an EXE release.
 
+[2.5.0]: https://github.com/Sixth49/CC2_BED_MESH/releases/tag/v2.5.0
 [2.4.1]: https://github.com/Sixth49/CC2_BED_MESH/releases/tag/v2.4.1

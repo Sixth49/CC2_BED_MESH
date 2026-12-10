@@ -1,4 +1,4 @@
-use crate::mesh_view::{self, Camera, MeshData};
+use crate::mesh_view::{self, Camera, HeatmapView, MeshData};
 use anyhow::{Result, anyhow};
 use cc2_bed_mesh::capture::{
     Capture, CaptureMode, CompletionState, DumpRecord, TimingEstimate, completion_ready,
@@ -39,6 +39,11 @@ const FONT_SECTION: f32 = 18.0;
 const FONT_PAGE: f32 = 26.0;
 const BUTTON_HEIGHT: f32 = 36.0;
 const FORM_WIDTH: f32 = 520.0;
+/// Interface was designed against a 2560 × 1440 desktop, so other display
+/// sizes scale the whole point-based layout proportionally.
+const DESIGN_SIZE: Vec2 = Vec2::new(2560.0, 1440.0);
+const MIN_UI_SCALE: f32 = 0.8;
+const MAX_UI_SCALE: f32 = 1.4;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
@@ -138,12 +143,16 @@ struct Cc2App {
     second_dump: Option<PathBuf>,
     result: Option<ResultView>,
     camera: Camera,
+    heatmap: HeatmapView,
     relative: bool,
     map_mode: MapMode,
     comparison_tab: ComparisonTab,
     confirm_cancel_capture: bool,
     confirm_delete_profile: bool,
     confirm_auto_leveling: bool,
+    /// Zoom factor that the adaptive scaling applied last; used to detect a
+    /// manual zoom (Ctrl +/−) that must not be overridden.
+    ui_scale: Option<((i32, i32), f32)>,
 }
 
 impl Cc2App {
@@ -197,18 +206,61 @@ impl Cc2App {
             second_dump: None,
             result: None,
             camera: Camera::default(),
+            heatmap: HeatmapView::default(),
             relative: true,
             map_mode: MapMode::Absolute,
             comparison_tab: ComparisonTab::Separate,
             confirm_cancel_capture: false,
             confirm_delete_profile: false,
             confirm_auto_leveling: false,
+            ui_scale: None,
         }
     }
 
     fn reload_profiles(&mut self) -> Result<()> {
         self.profiles = profiles::load(&self.root)?;
         Ok(())
+    }
+
+    /// The layout is designed for a 2560 × 1440 desktop. On other displays the
+    /// whole point-based interface is scaled proportionally, so that text,
+    /// paddings and map sizes keep the same relative proportions.
+    fn apply_adaptive_scale(&mut self, ctx: &egui::Context) {
+        let (monitor, ppp, maximized) = ctx.input(|input| {
+            (
+                input.viewport().monitor_size,
+                input.pixels_per_point,
+                input.viewport().maximized.unwrap_or(false),
+            )
+        });
+        let Some(monitor) = monitor else {
+            return;
+        };
+        if monitor.x < 1.0 || monitor.y < 1.0 {
+            return;
+        }
+        // `monitor_size` is reported in points with the interface scale applied,
+        // so multiplying it by `pixels_per_point` yields the physical size of the
+        // display. That product stays constant while the scale changes.
+        let physical = monitor * ppp;
+        let key = (physical.x.round() as i32, physical.y.round() as i32);
+        let scale = (physical.x / DESIGN_SIZE.x)
+            .min(physical.y / DESIGN_SIZE.y)
+            .clamp(MIN_UI_SCALE, MAX_UI_SCALE);
+        // Recompute only when the display changes, so a manual interface zoom
+        // (Ctrl +/−) made by the user is preserved.
+        if self.ui_scale == Some((key, scale)) {
+            return;
+        }
+        self.ui_scale = Some((key, scale));
+        if (ctx.zoom_factor() - scale).abs() > 0.01 {
+            ctx.set_zoom_factor(scale);
+        }
+        // The window is laid out for 2560 × 1440; on smaller displays open it
+        // maximized so the layout keeps room for the maps.
+        if !maximized && (physical.x < DESIGN_SIZE.x || physical.y < DESIGN_SIZE.y) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
     }
 
     fn spawn(&mut self, status: &str, task: impl FnOnce() -> TaskResult + Send + 'static) {
@@ -355,6 +407,7 @@ impl Cc2App {
                             reused,
                         });
                         self.camera.reset();
+                        self.heatmap.reset();
                         self.map_mode = MapMode::Absolute;
                         self.page = Page::Result;
                         self.status = if reused {
@@ -387,6 +440,7 @@ impl Cc2App {
                             reused,
                         });
                         self.camera.reset();
+                        self.heatmap.reset();
                         self.comparison_tab = ComparisonTab::Separate;
                         self.relative = false;
                         self.page = Page::Result;
@@ -829,6 +883,7 @@ pub fn run() -> Result<()> {
 
 impl eframe::App for Cc2App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.apply_adaptive_scale(ctx);
         self.process_tasks();
         self.check_capture_completion();
         self.handle_dropped_files(ctx);
@@ -874,7 +929,7 @@ impl eframe::App for Cc2App {
                 }
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.label(
-                        RichText::new("Версия 2.4.1")
+                        RichText::new(format!("Версия {}", env!("CARGO_PKG_VERSION")))
                             .size(FONT_CAPTION)
                             .color(MUTED),
                     );
@@ -1545,6 +1600,7 @@ impl Cc2App {
             }
             if ui.add(secondary_button("Сбросить камеру")).clicked() {
                 self.camera.reset();
+                self.heatmap.reset();
             }
         });
         ui.add_space(10.0);
@@ -1565,15 +1621,27 @@ impl Cc2App {
                         Self::show_geometry(ui, report);
                         ui.add_space(10.0);
                         match self.map_mode {
-                            MapMode::Absolute => {
-                                mesh_view::show_pair(ui, data, &mut self.camera, false)
-                            }
-                            MapMode::Relative => {
-                                mesh_view::show_pair(ui, data, &mut self.camera, true)
-                            }
-                            MapMode::Shape => {
-                                mesh_view::show_pair(ui, shape, &mut self.camera, false)
-                            }
+                            MapMode::Absolute => mesh_view::show_pair(
+                                ui,
+                                data,
+                                &mut self.camera,
+                                &mut self.heatmap,
+                                false,
+                            ),
+                            MapMode::Relative => mesh_view::show_pair(
+                                ui,
+                                data,
+                                &mut self.camera,
+                                &mut self.heatmap,
+                                true,
+                            ),
+                            MapMode::Shape => mesh_view::show_pair(
+                                ui,
+                                shape,
+                                &mut self.camera,
+                                &mut self.heatmap,
+                                false,
+                            ),
                         }
                     }
                     ResultKind::Comparison {
@@ -1615,6 +1683,7 @@ impl Cc2App {
                                             ui,
                                             first,
                                             &mut self.camera,
+                                            &mut self.heatmap,
                                             self.relative,
                                         );
                                     });
@@ -1632,6 +1701,7 @@ impl Cc2App {
                                             ui,
                                             second,
                                             &mut self.camera,
+                                            &mut self.heatmap,
                                             self.relative,
                                         );
                                     });
@@ -1644,7 +1714,13 @@ impl Cc2App {
                                         .strong()
                                         .color(TEXT),
                                 );
-                                mesh_view::show_pair(ui, delta, &mut self.camera, false);
+                                mesh_view::show_pair(
+                                    ui,
+                                    delta,
+                                    &mut self.camera,
+                                    &mut self.heatmap,
+                                    false,
+                                );
                             }
                         }
                     }
