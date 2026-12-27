@@ -1,11 +1,8 @@
+use crate::ui_style::{Palette, RADIUS};
 use cc2_bed_mesh::i18n::{Argument, Key, Language};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
-
-const GRID_LINE: Color32 = Color32::from_rgb(65, 79, 96);
-const TEXT: Color32 = Color32::from_rgb(220, 229, 239);
-const MUTED: Color32 = Color32::from_rgb(135, 151, 170);
 
 #[derive(Clone, Debug)]
 pub struct MeshData {
@@ -13,6 +10,8 @@ pub struct MeshData {
     pub ys: Vec<i32>,
     pub z: Vec<Vec<f64>>,
     relative_z: Vec<Vec<f64>>,
+    absolute_display: Box<GridDisplay>,
+    relative_display: Box<GridDisplay>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +20,77 @@ pub struct MeshStats {
     pub max: f64,
     pub mean: f64,
     pub peak_to_valley: f64,
+}
+
+#[derive(Clone, Debug)]
+struct GridDisplay {
+    stats: MeshStats,
+    labels: Vec<Vec<String>>,
+    compact_labels: Vec<Vec<String>>,
+    label_chars: usize,
+    compact_chars: usize,
+    minimum: (usize, usize),
+    maximum: (usize, usize),
+}
+
+// Do not amplify numerical residue from subtracting nearly identical heights.
+const MIN_COLOR_SPAN: f64 = 1e-9;
+
+impl GridDisplay {
+    fn new(values: &[Vec<f64>]) -> Self {
+        let stats = MeshData::stats_for_values(values);
+        let extrema = |target| {
+            values
+                .iter()
+                .enumerate()
+                .find_map(|(row, values)| {
+                    values
+                        .iter()
+                        .position(|&value| value == target)
+                        .map(|col| (row, col))
+                })
+                .unwrap_or_default()
+        };
+        let labels = values
+            .iter()
+            .map(|row| row.iter().map(|z| format!("{z:.3}")).collect())
+            .collect::<Vec<Vec<_>>>();
+        let compact_labels = values
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|z| {
+                        let text = format!("{z:+.2}");
+                        let text = text.trim_end_matches('0').trim_end_matches('.');
+                        if matches!(text, "-0" | "+0") {
+                            "0".to_owned()
+                        } else {
+                            text.to_owned()
+                        }
+                    })
+                    .collect()
+            })
+            .collect::<Vec<Vec<_>>>();
+        let max_chars =
+            |labels: &[Vec<String>]| labels.iter().flatten().map(String::len).max().unwrap_or(1);
+        Self {
+            stats,
+            label_chars: max_chars(&labels),
+            compact_chars: max_chars(&compact_labels),
+            labels,
+            compact_labels,
+            minimum: extrema(stats.min),
+            maximum: extrema(stats.max),
+        }
+    }
+
+    fn normalized(&self, value: f64) -> f32 {
+        if self.stats.peak_to_valley >= MIN_COLOR_SPAN {
+            ((value - self.stats.min) / self.stats.peak_to_valley) as f32
+        } else {
+            0.5
+        }
+    }
 }
 
 impl MeshData {
@@ -67,12 +137,16 @@ impl MeshData {
         let relative_z = z
             .iter()
             .map(|row| row.iter().map(|z| z - mean).collect())
-            .collect();
+            .collect::<Vec<Vec<f64>>>();
+        let absolute_display = Box::new(GridDisplay::new(&z));
+        let relative_display = Box::new(GridDisplay::new(&relative_z));
         Some(Self {
             xs,
             ys,
             z,
             relative_z,
+            absolute_display,
+            relative_display,
         })
     }
 
@@ -81,7 +155,15 @@ impl MeshData {
     }
 
     pub fn stats(&self, relative: bool) -> MeshStats {
-        Self::stats_for_values(self.values(relative))
+        self.display(relative).stats
+    }
+
+    fn display(&self, relative: bool) -> &GridDisplay {
+        if relative {
+            &self.relative_display
+        } else {
+            &self.absolute_display
+        }
     }
 
     fn stats_for_values(values: &[Vec<f64>]) -> MeshStats {
@@ -157,6 +239,13 @@ impl HeatmapView {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum PlotMode {
+    Combined,
+    Surface,
+    Heatmap,
+}
+
 pub fn show_pair(
     language: Language,
     ui: &mut egui::Ui,
@@ -164,13 +253,12 @@ pub fn show_pair(
     camera: &mut Camera,
     heatmap: &mut HeatmapView,
     relative: bool,
+    mode: PlotMode,
 ) {
     let width = ui.available_width();
-    let wide = width >= 820.0;
-    if wide {
-        let column_width = ((width - ui.spacing().item_spacing.x) * 0.5).max(200.0);
-        let height = column_width.clamp(380.0, 535.0);
-        ui.columns(2, |columns| {
+    let height = (ui.clip_rect().bottom() - ui.cursor().min.y - 70.0).clamp(280.0, 660.0);
+    match mode {
+        PlotMode::Combined if width >= 700.0 => ui.columns(2, |columns| {
             show_3d(
                 language,
                 &mut columns[0],
@@ -188,20 +276,52 @@ pub fn show_pair(
                 relative,
                 Some(height),
             );
-        });
-    } else {
-        show_3d(language, ui, data, camera, relative, None, None);
-        show_heatmap(language, ui, data, heatmap, relative, None);
+        }),
+        PlotMode::Combined => {
+            let height = height.min(390.0);
+            show_heatmap(language, ui, data, heatmap, relative, Some(height));
+            show_3d(language, ui, data, camera, relative, None, Some(height));
+        }
+        PlotMode::Surface => show_3d(language, ui, data, camera, relative, None, Some(height)),
+        PlotMode::Heatmap => show_heatmap(language, ui, data, heatmap, relative, Some(height)),
     }
+    show_legend(language, ui, data.stats(relative));
 }
 
 fn plot_size(ui: &egui::Ui, height: Option<f32>) -> Vec2 {
-    Vec2::new(
-        ui.available_width(),
-        height
-            .unwrap_or_else(|| ui.available_height().clamp(340.0, 520.0))
-            .clamp(340.0, 520.0),
-    )
+    Vec2::new(ui.available_width(), height.unwrap_or(380.0))
+}
+
+fn show_legend(language: Language, ui: &mut egui::Ui, stats: MeshStats) {
+    ui.horizontal_wrapped(|ui| {
+        ui.small(language.format(
+            Key::LegendHeight,
+            &[Argument::Text(format!("{:.3}", stats.min))],
+        ));
+        let width = (ui.available_width() - 84.0).clamp(45.0, 164.0);
+        let (bar, _) = ui.allocate_exact_size(Vec2::new(width, 8.0), Sense::hover());
+        for index in 0..32 {
+            let left = bar.left() + bar.width() * index as f32 / 32.0;
+            let right = bar.left() + bar.width() * (index + 1) as f32 / 32.0;
+            let t = if stats.peak_to_valley < MIN_COLOR_SPAN {
+                0.5
+            } else {
+                index as f32 / 31.0
+            };
+            ui.painter().rect_filled(
+                Rect::from_min_max(Pos2::new(left, bar.top()), Pos2::new(right, bar.bottom())),
+                0.0,
+                height_color(t),
+            );
+        }
+        ui.small(language.format(
+            Key::LegendHeight,
+            &[Argument::Text(format!("{:.3}", stats.max))],
+        ));
+        if stats.peak_to_valley >= MIN_COLOR_SPAN {
+            ui.small(Key::ExtremaLegend.text(language));
+        }
+    });
 }
 
 pub fn show_3d(
@@ -213,16 +333,15 @@ pub fn show_3d(
     opacity: Option<f32>,
     height: Option<f32>,
 ) {
-    let values = data.values(relative);
     let opacity = opacity.unwrap_or(1.0);
     let size = plot_size(ui, height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 12.0, Color32::from_rgb(12, 18, 27));
+    painter.rect_filled(rect, RADIUS, PLOT_BACKGROUND);
     painter.rect_stroke(
         rect,
-        12.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(35, 49, 66)),
+        RADIUS,
+        Stroke::new(1.0_f32, Palette::of(ui).border),
         egui::StrokeKind::Inside,
     );
 
@@ -243,13 +362,15 @@ pub fn show_3d(
         }
     }
 
-    draw_surface(language, &painter, &response, data, values, camera, opacity);
+    draw_surface(
+        language, &painter, &response, data, relative, camera, opacity,
+    );
     painter.text(
         rect.left_bottom() + Vec2::new(14.0, -24.0),
         egui::Align2::LEFT_BOTTOM,
         Key::RotateZoomHint.text(language),
         FontId::proportional(12.0),
-        MUTED,
+        PLOT_MUTED,
     );
 }
 
@@ -265,13 +386,15 @@ fn draw_surface(
     painter: &egui::Painter,
     response: &egui::Response,
     data: &MeshData,
-    values: &[Vec<f64>],
+    relative: bool,
     camera: &Camera,
     opacity: f32,
 ) {
     let rect = response.rect;
     let hover = response.hover_pos();
-    let stats = MeshData::stats_for_values(values);
+    let values = data.values(relative);
+    let display = data.display(relative);
+    let stats = display.stats;
     let min = stats.min;
     let max = stats.max;
     let range = (max - min).max(1e-9);
@@ -309,7 +432,7 @@ fn draw_surface(
             let projected =
                 corners.map(|(x, y)| project(data.xs[x] as f32, data.ys[y] as f32, values[y][x]));
             let average_z = corners.iter().map(|(x, y)| values[*y][*x]).sum::<f64>() / 4.0;
-            let t = ((average_z - min) / range) as f32;
+            let t = display.normalized(average_z);
             let mut color = height_color(t);
             if opacity < 1.0 {
                 color = Color32::from_rgba_unmultiplied(
@@ -394,7 +517,7 @@ fn draw_surface(
         egui::Align2::CENTER_CENTER,
         Key::BedFront.text(language),
         FontId::proportional(12.0),
-        Color32::from_rgb(74, 172, 255),
+        PLOT_AXIS,
     );
 
     if let Some((_, position, x, y, z)) = nearest {
@@ -407,7 +530,7 @@ fn draw_surface(
                 Argument::Text(format!("{:.6}", z)),
             ],
         );
-        let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), TEXT);
+        let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), PLOT_TEXT);
         let tooltip = Rect::from_min_size(
             position + Vec2::new(14.0, -52.0),
             galley.size() + Vec2::new(18.0, 14.0),
@@ -420,37 +543,20 @@ fn draw_surface(
         painter.rect_stroke(
             tooltip,
             7.0,
-            Stroke::new(1.0_f32, GRID_LINE),
+            Stroke::new(1.0_f32, PLOT_BORDER),
             egui::StrokeKind::Inside,
         );
-        painter.galley(tooltip.left_top() + Vec2::new(9.0, 7.0), galley, TEXT);
+        painter.galley(tooltip.left_top() + Vec2::new(9.0, 7.0), galley, PLOT_TEXT);
     }
-
-    let legend = language.format(
-        Key::LegendHeight,
-        &[Argument::Text(format!("{:.3}", stats.min))],
-    );
-    painter.text(
-        rect.left_top() + Vec2::new(14.0, 12.0),
-        egui::Align2::LEFT_TOP,
-        legend,
-        FontId::proportional(12.0),
-        MUTED,
-    );
-    painter.text(
-        rect.right_top() + Vec2::new(-14.0, 12.0),
-        egui::Align2::RIGHT_TOP,
-        language.format(
-            Key::LegendHeight,
-            &[Argument::Text(format!("{:.3}", stats.max))],
-        ),
-        FontId::proportional(12.0),
-        MUTED,
-    );
 }
 
 const HEATMAP_MIN_ZOOM: f32 = 1.0;
 const HEATMAP_MAX_ZOOM: f32 = 8.0;
+const PLOT_BACKGROUND: Color32 = Color32::from_rgb(15, 20, 27);
+const PLOT_BORDER: Color32 = Color32::from_rgb(43, 53, 65);
+const PLOT_TEXT: Color32 = Color32::from_rgb(230, 237, 244);
+const PLOT_MUTED: Color32 = Color32::from_rgb(160, 176, 195);
+const PLOT_AXIS: Color32 = Color32::from_rgb(128, 178, 248);
 const HEATMAP_MIN_LABEL: f32 = 7.5;
 const HEATMAP_MAX_LABEL: f32 = 13.0;
 
@@ -463,15 +569,16 @@ pub fn show_heatmap(
     height: Option<f32>,
 ) {
     let values = data.values(relative);
-    let stats = MeshData::stats_for_values(values);
+    let display = data.display(relative);
+    let stats = display.stats;
     let size = plot_size(ui, height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 12.0, Color32::from_rgb(12, 18, 27));
+    painter.rect_filled(rect, RADIUS, PLOT_BACKGROUND);
     painter.rect_stroke(
         rect,
-        12.0,
-        Stroke::new(1.0_f32, Color32::from_rgb(35, 49, 66)),
+        RADIUS,
+        Stroke::new(1.0_f32, Palette::of(ui).border),
         egui::StrokeKind::Inside,
     );
 
@@ -531,61 +638,30 @@ pub fn show_heatmap(
     let ch = map_size / ny as f32;
     let cells = painter.with_clip_rect(area.expand(0.5));
 
-    let labels = values
-        .iter()
-        .map(|row| row.iter().map(|z| format!("{z:.3}")).collect::<Vec<_>>())
-        .collect::<Vec<_>>();
-    let compact_labels = values
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|z| {
-                    let text = format!("{z:+.2}");
-                    let text = text.trim_end_matches('0').trim_end_matches('.').to_owned();
-                    if text == "-0" || text == "+0" {
-                        "0".to_owned()
-                    } else {
-                        text
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .collect::<Vec<_>>();
-    let widest = labels
-        .iter()
-        .flatten()
-        .max_by_key(|text| text.chars().count());
-    let reference_width = widest.map_or(0.0, |text| {
-        painter
-            .layout_no_wrap(text.clone(), FontId::proportional(HEATMAP_MAX_LABEL), TEXT)
-            .size()
-            .x
-    });
     let cell_min = cw.min(ch);
-    let mut font_size = if reference_width > 0.0 {
-        (HEATMAP_MAX_LABEL * (cell_min - 5.0) / reference_width).min(HEATMAP_MAX_LABEL)
-    } else {
-        HEATMAP_MAX_LABEL
+    let glyph_width = painter
+        .layout_no_wrap(
+            "0".to_owned(),
+            FontId::monospace(HEATMAP_MAX_LABEL),
+            PLOT_TEXT,
+        )
+        .size()
+        .x;
+    let font_for = |chars: usize, cap: f32| {
+        (HEATMAP_MAX_LABEL * (cell_min - 5.0) / (glyph_width * chars as f32)).min(cap)
     };
-    let mut compact = false;
-    if font_size < HEATMAP_MIN_LABEL {
-        let compact_width = compact_labels
-            .iter()
-            .flatten()
-            .map(|text| {
-                painter
-                    .layout_no_wrap(text.clone(), FontId::proportional(10.0), TEXT)
-                    .size()
-                    .x
-            })
-            .fold(0.0_f32, f32::max);
-        if compact_width > 0.0 {
-            font_size = (10.0 * (cell_min - 4.0) / compact_width).min(10.0);
-            compact = font_size >= HEATMAP_MIN_LABEL;
+    let (font_size, labels) = {
+        let full = font_for(display.label_chars, HEATMAP_MAX_LABEL);
+        if full >= HEATMAP_MIN_LABEL {
+            (full, &display.labels)
+        } else {
+            (
+                font_for(display.compact_chars, 10.0),
+                &display.compact_labels,
+            )
         }
-    }
+    };
     let show_values = font_size >= HEATMAP_MIN_LABEL;
-    let labels: &[Vec<String>] = if compact { &compact_labels } else { &labels };
 
     let tick_font = if cell_min < 24.0 { 9.0 } else { 10.0 };
     let tick_step = |cell: f32| ((24.0 / cell).ceil() as usize).max(1);
@@ -596,7 +672,7 @@ pub fn show_heatmap(
         let display_row = ny - 1 - row;
         let row_top = origin.y + display_row as f32 * ch;
         let row_visible = row_top + ch > area.top() && row_top < area.bottom();
-        for (col, x) in data.xs.iter().enumerate() {
+        for col in 0..nx {
             let cell = Rect::from_min_size(
                 origin + Vec2::new(col as f32 * cw, display_row as f32 * ch),
                 Vec2::new(cw, ch),
@@ -605,8 +681,8 @@ pub fn show_heatmap(
                 continue;
             }
             let z = values[row][col];
-            let t = ((z - stats.min) / stats.peak_to_valley.max(1e-9)) as f32;
-            cells.rect_filled(cell, 0.0, height_color(t));
+            let color = height_color(display.normalized(z));
+            cells.rect_filled(cell, 0.0, color);
             cells.rect_stroke(
                 cell,
                 0.0,
@@ -618,18 +694,36 @@ pub fn show_heatmap(
                     cell.center(),
                     egui::Align2::CENTER_CENTER,
                     &labels[row][col],
-                    FontId::proportional(font_size),
-                    Color32::from_rgb(8, 15, 24),
+                    FontId::monospace(font_size),
+                    heatmap_text(color),
                 );
             }
-            if col % tick_step(cw) == 0 {
-                painter.text(
-                    Pos2::new(cell.center().x, plot_bottom + 12.0),
-                    egui::Align2::CENTER_CENTER,
-                    x.to_string(),
-                    FontId::proportional(tick_font),
-                    MUTED,
+            if stats.peak_to_valley >= MIN_COLOR_SPAN
+                && cell_min > 17.0
+                && ((row, col) == display.minimum || (row, col) == display.maximum)
+            {
+                let edge = heatmap_text(color);
+                cells.rect_stroke(
+                    cell.shrink(1.5),
+                    1.0,
+                    Stroke::new(1.3_f32, edge),
+                    egui::StrokeKind::Inside,
                 );
+                let point = cell.left_top() + Vec2::new(8.0, 8.0);
+                let direction = if (row, col) == display.minimum {
+                    1.0
+                } else {
+                    -1.0
+                };
+                cells.add(Shape::convex_polygon(
+                    vec![
+                        point + Vec2::new(0.0, 4.0 * direction),
+                        point + Vec2::new(-3.5, -2.0 * direction),
+                        point + Vec2::new(3.5, -2.0 * direction),
+                    ],
+                    edge,
+                    Stroke::NONE,
+                ));
             }
         }
         if row_visible && row % tick_step(ch) == 0 {
@@ -638,7 +732,24 @@ pub fn show_heatmap(
                 egui::Align2::RIGHT_CENTER,
                 y.to_string(),
                 FontId::proportional(tick_font),
-                MUTED,
+                PLOT_MUTED,
+            );
+        }
+    }
+
+    let horizontal_ticks = painter.with_clip_rect(Rect::from_min_max(
+        Pos2::new(area.left(), plot_bottom),
+        Pos2::new(area.right(), rect.bottom()),
+    ));
+    for (col, x) in data.xs.iter().enumerate().step_by(tick_step(cw)) {
+        let center_x = origin.x + (col as f32 + 0.5) * cw;
+        if center_x >= area.left() && center_x <= area.right() {
+            horizontal_ticks.text(
+                Pos2::new(center_x, plot_bottom + 12.0),
+                egui::Align2::CENTER_CENTER,
+                x.to_string(),
+                FontId::proportional(tick_font),
+                PLOT_MUTED,
             );
         }
     }
@@ -683,21 +794,21 @@ pub fn show_heatmap(
         egui::Align2::LEFT_TOP,
         Key::HeatmapAxisY.text(language),
         FontId::proportional(11.5),
-        MUTED,
+        PLOT_MUTED,
     );
     let header_font = FontId::proportional(11.0);
     let header_left = painter
         .layout_no_wrap(
             Key::HeatmapAxisY.text(language).to_owned(),
             FontId::proportional(11.5),
-            MUTED,
+            PLOT_MUTED,
         )
         .size()
         .x;
     let header_right = if view.zoom > HEATMAP_MIN_ZOOM + 1e-3 {
         let badge = format!("×{:.1}", view.zoom);
         let width = painter
-            .layout_no_wrap(badge.clone(), header_font.clone(), MUTED)
+            .layout_no_wrap(badge.clone(), header_font.clone(), PLOT_MUTED)
             .size()
             .x;
         painter.text(
@@ -705,7 +816,7 @@ pub fn show_heatmap(
             egui::Align2::RIGHT_TOP,
             badge,
             header_font.clone(),
-            MUTED,
+            PLOT_MUTED,
         );
         width
     } else {
@@ -718,12 +829,12 @@ pub fn show_heatmap(
             egui::Align2::CENTER_TOP,
             Key::BedRear.text(language),
             header_font,
-            MUTED,
+            PLOT_MUTED,
         );
     }
     let hint = Key::HeatmapControls.text(language);
     let hint_width = painter
-        .layout_no_wrap(hint.to_owned(), FontId::proportional(10.5), MUTED)
+        .layout_no_wrap(hint.to_owned(), FontId::proportional(10.5), PLOT_MUTED)
         .size()
         .x;
     if rect.width() > hint_width + 40.0 {
@@ -732,7 +843,7 @@ pub fn show_heatmap(
             egui::Align2::RIGHT_BOTTOM,
             hint,
             FontId::proportional(10.5),
-            MUTED,
+            PLOT_MUTED,
         );
     } else if rect.width() > 260.0 {
         painter.text(
@@ -740,7 +851,7 @@ pub fn show_heatmap(
             egui::Align2::RIGHT_BOTTOM,
             Key::ScrollToZoom.text(language),
             FontId::proportional(10.5),
-            MUTED,
+            PLOT_MUTED,
         );
     }
     painter.text(
@@ -748,7 +859,7 @@ pub fn show_heatmap(
         egui::Align2::CENTER_CENTER,
         Key::HeatmapAxisX.text(language),
         FontId::proportional(12.0),
-        Color32::from_rgb(74, 172, 255),
+        PLOT_AXIS,
     );
 
     if let Some(pointer) = response.hover_pos() {
@@ -777,7 +888,8 @@ pub fn show_heatmap(
                             Argument::Text(format!("{:.4}", values[row][col])),
                         ],
                     );
-                    let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), TEXT);
+                    let galley =
+                        painter.layout_no_wrap(text, FontId::proportional(13.0), PLOT_TEXT);
                     let size = galley.size() + Vec2::new(18.0, 14.0);
                     let mut min = pointer + Vec2::new(16.0, 16.0);
                     if min.x + size.x > rect.right() - 6.0 {
@@ -795,32 +907,42 @@ pub fn show_heatmap(
                     painter.rect_stroke(
                         tooltip,
                         7.0,
-                        Stroke::new(1.0_f32, GRID_LINE),
+                        Stroke::new(1.0_f32, PLOT_BORDER),
                         egui::StrokeKind::Inside,
                     );
-                    painter.galley(tooltip.left_top() + Vec2::new(9.0, 7.0), galley, TEXT);
+                    painter.galley(tooltip.left_top() + Vec2::new(9.0, 7.0), galley, PLOT_TEXT);
                 }
             }
         }
     }
 }
 
-pub fn height_color(t: f32) -> Color32 {
-    let t = t.clamp(0.0, 1.0);
-    let (r, g, b) = if t < 0.25 {
-        let u = t / 0.25;
-        (46.0 + 35.0 * u, 83.0 + 112.0 * u, 173.0 + 34.0 * u)
-    } else if t < 0.5 {
-        let u = (t - 0.25) / 0.25;
-        (81.0 - 22.0 * u, 195.0 + 16.0 * u, 207.0 - 151.0 * u)
-    } else if t < 0.75 {
-        let u = (t - 0.5) / 0.25;
-        (59.0 + 183.0 * u, 211.0 - 35.0 * u, 56.0 + 77.0 * u)
+fn heatmap_text(color: Color32) -> Color32 {
+    let [red, green, blue, _] = color.to_array();
+    let luminance = 0.2126 * f32::from(red) + 0.7152 * f32::from(green) + 0.0722 * f32::from(blue);
+    if luminance > 144.0 {
+        Color32::from_rgb(15, 23, 36)
     } else {
-        let u = (t - 0.75) / 0.25;
-        (242.0 + 13.0 * u, 176.0 - 115.0 * u, 133.0 - 93.0 * u)
-    };
-    Color32::from_rgb(r as u8, g as u8, b as u8)
+        Color32::WHITE
+    }
+}
+
+fn height_color(t: f32) -> Color32 {
+    const STOPS: [[f32; 3]; 5] = [
+        [34.0, 72.0, 137.0],
+        [73.0, 139.0, 184.0],
+        [235.0, 240.0, 242.0],
+        [232.0, 153.0, 97.0],
+        [156.0, 53.0, 48.0],
+    ];
+    let position = t.clamp(0.0, 1.0) * 4.0;
+    let first = (position as usize).min(3);
+    let fraction = position - first as f32;
+    let [r, g, b] = [0, 1, 2].map(|channel| {
+        (STOPS[first][channel] + (STOPS[first + 1][channel] - STOPS[first][channel]) * fraction)
+            as u8
+    });
+    Color32::from_rgb(r, g, b)
 }
 
 #[cfg(test)]
@@ -831,6 +953,14 @@ pub fn height_color(t: f32) -> Color32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn color_scale_does_not_amplify_floating_point_noise() {
+        let grid = GridDisplay::new(&[vec![0.1, 0.1 + f64::EPSILON]]);
+        assert!(grid.stats.peak_to_valley > 0.0);
+        assert_eq!(grid.normalized(0.1), 0.5);
+        assert_eq!(grid.normalized(0.1 + f64::EPSILON), 0.5);
+    }
 
     #[test]
     fn report_data_and_relative_mode_are_correct() {

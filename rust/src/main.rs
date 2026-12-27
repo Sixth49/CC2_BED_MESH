@@ -2,6 +2,7 @@
 
 mod mesh_view;
 mod ui;
+mod ui_style;
 
 use anyhow::{Result, bail};
 use cc2_bed_mesh::i18n::{Argument, Key, Language, Message};

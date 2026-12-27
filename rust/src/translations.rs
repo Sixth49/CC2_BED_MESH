@@ -217,7 +217,7 @@ catalog! {
     BedRear => "ЗАД", "REAR";
     HeatmapControls => "колесо — масштаб · перетаскивание — сдвиг · двойной щелчок — сброс", "Scroll to zoom · drag to pan · double-click to reset";
     ScrollToZoom => "колесо — масштаб", "Scroll to zoom";
-    HeatmapAxisX => "X, мм  ·  ↑  ДВЕРЦА · ПЕРЕД", "X, mm  ·  ↑  DOOR · FRONT";
+    HeatmapAxisX => "X, мм · ДВЕРЦА · ПЕРЕД", "X, mm · DOOR · FRONT";
     HeatmapHover => "X {0} · Y {1}\nZ {2} мм", "X {0} · Y {1}\nZ {2} mm";
     CreateDataFolderFailed => "Не удалось создать папку данных: {0}", "Could not create the data folder: {0}";
     IncompleteMapExport => "Не удалось создать полный комплект карты.", "Could not create all bed map files.";
@@ -369,4 +369,34 @@ catalog! {
     PngComparison => "Сравнение CC2: второй замер минус первый", "CC2 comparison: second minus first";
     UnknownError => "неизвестная ошибка", "unknown error";
     HttpError => "HTTP-ошибка", "HTTP error";
+
+    Appearance => "Оформление", "Appearance";
+    ThemeDark => "Тёмная", "Dark";
+    ThemeLight => "Светлая", "Light";
+    SaveAppearanceFailed => "Не удалось сохранить оформление: {0}", "Could not save appearance: {0}";
+    ConnectionOffline => "Нет подключения", "Not connected";
+    ConnectionOnline => "Подключён", "Connected";
+    ConnectionPending => "Подключение…", "Connecting…";
+    NeedPrinter => "Подключите принтер, чтобы начать замер.", "Connect the printer to start a measurement.";
+    ConnectionLost => "Связь потеряна", "Connection lost";
+    PrepareMeasurement => "Подготовка замера", "Measurement setup";
+    GridStandardShort => "11 × 11", "11 × 11";
+    GridQuickShort => "4 × 4", "4 × 4";
+    PrinterSearch => "Поиск в сети", "Network discovery";
+    ExportActions => "Экспорт", "Export";
+    ViewCombined => "2D и 3D", "2D and 3D";
+    ViewHeatmap => "Тепловая карта", "Heatmap";
+    ViewSurface => "3D-поверхность", "3D surface";
+    ViewSelect => "Вид карты", "Map view";
+    MeasurementDetails => "Геометрия и регулировка", "Geometry and adjustment";
+    MeanHeight => "Среднее", "Mean";
+    DumpCount => "Замеры · {0}", "Measurements · {0}";
+    SelectDumpHint => "Выберите замер в списке, чтобы построить карту или открыть его папку.", "Select a measurement to build a bed map or open its folder.";
+    MissingComparisonFile => "Выберите два замера для сравнения.", "Select two measurements to compare.";
+    NoTemperature => "—", "—";
+    MarkerMinimum => "↓ минимум", "↓ minimum";
+    MarkerMaximum => "↑ максимум", "↑ maximum";
+
+    ExtremaLegend => "Треугольники отмечают минимум и максимум", "Triangles mark the minimum and maximum";
+    StorageHelp => "Дампов в библиотеке: {0}. Для HTML-отчётов нужен доступ к CDN Plotly. Встроенный просмотрщик работает без интернета.", "Dumps in library: {0}. HTML reports require access to the Plotly CDN. The built-in viewer works offline.";
 }

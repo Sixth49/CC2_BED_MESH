@@ -16,7 +16,7 @@
 
   **[Скачать для Windows](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)** · [Быстрый старт](#быстрый-старт) · [Документация](#документация)
 
-  <img src="assets/screenshots/bed-mesh-overview.png" alt="Реальная 3D-карта стола и тепловая карта в CC2 Bed Mesh">
+  <img src="assets/screenshots/bed-mesh-overview.png" alt="Рабочая область с 3D-поверхностью, тепловой картой и статистикой тестового замера">
 </div>
 
 ## Зачем нужен CC2 Bed Mesh
@@ -38,7 +38,7 @@
 
 ## Как выглядит сравнение
 
-![Сравнение двух реальных замеров](assets/screenshots/measurement-comparison.png)
+![Сравнение двух тестовых замеров на тепловых картах](assets/screenshots/measurement-comparison.png)
 
 Сравнение по умолчанию открывается в режиме **«Абсолютные Z»**. Исходные значения сохраняются: подозрительные точки отмечаются, но не исправляются автоматически.
 

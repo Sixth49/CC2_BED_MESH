@@ -16,7 +16,7 @@
 
   **[Download for Windows](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)** · [Quick start](#quick-start) · [Documentation](#documentation)
 
-  <img src="assets/screenshots/bed-mesh-overview.png" alt="CC2 Bed Mesh showing a real 3D bed surface and heatmap">
+  <img src="assets/screenshots/bed-mesh-overview.png" alt="Workspace showing the 3D surface, heatmap, and statistics for a test measurement">
 </div>
 
 ## Why CC2 Bed Mesh
@@ -38,7 +38,7 @@ The application is intended for CC2 owners who want to inspect bed geometry, com
 
 ## See it in use
 
-![Two real measurements compared side by side](assets/screenshots/measurement-comparison.png)
+![Heatmaps for two test measurements shown side by side](assets/screenshots/measurement-comparison.png)
 
 Comparison opens in **Absolute Z** mode by default. Every map retains its source values; suspicious points are flagged rather than silently corrected.
 

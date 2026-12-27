@@ -4,6 +4,7 @@ The project uses [Semantic Versioning](https://semver.org/).
 
 ## Unreleased
 
+- Redesigned the measurement setup, dump library, and map workspace. Added a light theme, a plot view selector, and statistics for the active mode.
 - The interface, PNG labels, and HTML reports are available in Russian and English. The interface language switches immediately and is saved between launches.
 
 ## [2.5.0] — 2026-12-10
