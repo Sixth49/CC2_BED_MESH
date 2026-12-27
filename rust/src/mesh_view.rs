@@ -1,3 +1,4 @@
+use cc2_bed_mesh::i18n::{Argument, Key, Language};
 use eframe::egui::{self, Color32, FontId, Pos2, Rect, Sense, Shape, Stroke, Vec2};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,6 +158,7 @@ impl HeatmapView {
 }
 
 pub fn show_pair(
+    language: Language,
     ui: &mut egui::Ui,
     data: &MeshData,
     camera: &mut Camera,
@@ -169,12 +171,27 @@ pub fn show_pair(
         let column_width = ((width - ui.spacing().item_spacing.x) * 0.5).max(200.0);
         let height = column_width.clamp(380.0, 535.0);
         ui.columns(2, |columns| {
-            show_3d(&mut columns[0], data, camera, relative, None, Some(height));
-            show_heatmap(&mut columns[1], data, heatmap, relative, Some(height));
+            show_3d(
+                language,
+                &mut columns[0],
+                data,
+                camera,
+                relative,
+                None,
+                Some(height),
+            );
+            show_heatmap(
+                language,
+                &mut columns[1],
+                data,
+                heatmap,
+                relative,
+                Some(height),
+            );
         });
     } else {
-        show_3d(ui, data, camera, relative, None, None);
-        show_heatmap(ui, data, heatmap, relative, None);
+        show_3d(language, ui, data, camera, relative, None, None);
+        show_heatmap(language, ui, data, heatmap, relative, None);
     }
 }
 
@@ -188,6 +205,7 @@ fn plot_size(ui: &egui::Ui, height: Option<f32>) -> Vec2 {
 }
 
 pub fn show_3d(
+    language: Language,
     ui: &mut egui::Ui,
     data: &MeshData,
     camera: &mut Camera,
@@ -225,19 +243,11 @@ pub fn show_3d(
         }
     }
 
-    draw_surface(
-        &painter,
-        rect,
-        data,
-        values,
-        camera,
-        opacity,
-        response.hover_pos(),
-    );
+    draw_surface(language, &painter, &response, data, values, camera, opacity);
     painter.text(
         rect.left_bottom() + Vec2::new(14.0, -24.0),
         egui::Align2::LEFT_BOTTOM,
-        "Перетаскивайте для вращения · колесо — масштаб",
+        Key::RotateZoomHint.text(language),
         FontId::proportional(12.0),
         MUTED,
     );
@@ -251,14 +261,16 @@ struct ProjectedTriangle {
 }
 
 fn draw_surface(
+    language: Language,
     painter: &egui::Painter,
-    rect: Rect,
+    response: &egui::Response,
     data: &MeshData,
     values: &[Vec<f64>],
     camera: &Camera,
     opacity: f32,
-    hover: Option<Pos2>,
 ) {
+    let rect = response.rect;
+    let hover = response.hover_pos();
     let stats = MeshData::stats_for_values(values);
     let min = stats.min;
     let max = stats.max;
@@ -380,14 +392,21 @@ fn draw_surface(
     painter.text(
         door + Vec2::new(0.0, 31.0),
         egui::Align2::CENTER_CENTER,
-        "ДВЕРЦА · ПЕРЕД",
+        Key::BedFront.text(language),
         FontId::proportional(12.0),
         Color32::from_rgb(74, 172, 255),
     );
 
     if let Some((_, position, x, y, z)) = nearest {
         painter.circle_stroke(position, 7.0, Stroke::new(1.5_f32, Color32::WHITE));
-        let text = format!("X {x} · Y {y}\nZ {z:.6} мм");
+        let text = language.format(
+            Key::SurfaceHover,
+            &[
+                Argument::Text(x.to_string()),
+                Argument::Text(y.to_string()),
+                Argument::Text(format!("{:.6}", z)),
+            ],
+        );
         let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), TEXT);
         let tooltip = Rect::from_min_size(
             position + Vec2::new(14.0, -52.0),
@@ -407,7 +426,10 @@ fn draw_surface(
         painter.galley(tooltip.left_top() + Vec2::new(9.0, 7.0), galley, TEXT);
     }
 
-    let legend = format!("{:.3} мм", stats.min);
+    let legend = language.format(
+        Key::LegendHeight,
+        &[Argument::Text(format!("{:.3}", stats.min))],
+    );
     painter.text(
         rect.left_top() + Vec2::new(14.0, 12.0),
         egui::Align2::LEFT_TOP,
@@ -418,7 +440,10 @@ fn draw_surface(
     painter.text(
         rect.right_top() + Vec2::new(-14.0, 12.0),
         egui::Align2::RIGHT_TOP,
-        format!("{:.3} мм", stats.max),
+        language.format(
+            Key::LegendHeight,
+            &[Argument::Text(format!("{:.3}", stats.max))],
+        ),
         FontId::proportional(12.0),
         MUTED,
     );
@@ -430,6 +455,7 @@ const HEATMAP_MIN_LABEL: f32 = 7.5;
 const HEATMAP_MAX_LABEL: f32 = 13.0;
 
 pub fn show_heatmap(
+    language: Language,
     ui: &mut egui::Ui,
     data: &MeshData,
     view: &mut HeatmapView,
@@ -655,14 +681,14 @@ pub fn show_heatmap(
     painter.text(
         rect.left_top() + Vec2::new(14.0, 9.0),
         egui::Align2::LEFT_TOP,
-        "Y, мм · тепловая карта",
+        Key::HeatmapAxisY.text(language),
         FontId::proportional(11.5),
         MUTED,
     );
     let header_font = FontId::proportional(11.0);
     let header_left = painter
         .layout_no_wrap(
-            "Y, мм · тепловая карта".to_owned(),
+            Key::HeatmapAxisY.text(language).to_owned(),
             FontId::proportional(11.5),
             MUTED,
         )
@@ -690,12 +716,12 @@ pub fn show_heatmap(
         painter.text(
             Pos2::new(area.center().x, rect.top() + 9.0),
             egui::Align2::CENTER_TOP,
-            "ЗАД",
+            Key::BedRear.text(language),
             header_font,
             MUTED,
         );
     }
-    let hint = "колесо — масштаб · перетаскивание — сдвиг · двойной щелчок — сброс";
+    let hint = Key::HeatmapControls.text(language);
     let hint_width = painter
         .layout_no_wrap(hint.to_owned(), FontId::proportional(10.5), MUTED)
         .size()
@@ -712,7 +738,7 @@ pub fn show_heatmap(
         painter.text(
             rect.right_bottom() + Vec2::new(-14.0, -8.0),
             egui::Align2::RIGHT_BOTTOM,
-            "колесо — масштаб",
+            Key::ScrollToZoom.text(language),
             FontId::proportional(10.5),
             MUTED,
         );
@@ -720,7 +746,7 @@ pub fn show_heatmap(
     painter.text(
         Pos2::new(area.center().x, rect.bottom() - 26.0),
         egui::Align2::CENTER_CENTER,
-        "X, мм  ·  ↑  ДВЕРЦА · ПЕРЕД",
+        Key::HeatmapAxisX.text(language),
         FontId::proportional(12.0),
         Color32::from_rgb(74, 172, 255),
     );
@@ -743,9 +769,13 @@ pub fn show_heatmap(
                         Stroke::new(1.6_f32, Color32::WHITE),
                         egui::StrokeKind::Inside,
                     );
-                    let text = format!(
-                        "X {} · Y {}\nZ {:.4} мм",
-                        data.xs[col], data.ys[row], values[row][col]
+                    let text = language.format(
+                        Key::HeatmapHover,
+                        &[
+                            Argument::Text(data.xs[col].to_string()),
+                            Argument::Text(data.ys[row].to_string()),
+                            Argument::Text(format!("{:.4}", values[row][col])),
+                        ],
                     );
                     let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), TEXT);
                     let size = galley.size() + Vec2::new(18.0, 14.0);

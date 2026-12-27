@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, bail};
+use crate::i18n::{Argument, Key, LocalizedContext, Message};
+use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -49,8 +50,12 @@ enum ReadMode {
 }
 
 fn read_events(path: &Path, mode: ReadMode) -> Result<(Vec<Event>, usize)> {
-    let file =
-        File::open(path).with_context(|| format!("Не удалось открыть дамп: {}", path.display()))?;
+    let file = File::open(path).with_localized_context(|| {
+        Message::new(
+            Key::OpenDumpFailed,
+            vec![Argument::Text(path.display().to_string())],
+        )
+    })?;
     let mut events = Vec::new();
     let mut lines = 0;
     let mut state = [None::<f64>; 3];
@@ -67,15 +72,21 @@ fn read_events(path: &Path, mode: ReadMode) -> Result<(Vec<Event>, usize)> {
                 continue;
             }
             Err(error) => {
-                return Err(error).with_context(|| {
-                    format!("Дамп повреждён: ошибка JSON в строке {}.", index + 1)
+                return Err(error).with_localized_context(|| {
+                    Message::new(
+                        Key::DumpJsonLineFailed,
+                        vec![Argument::Text((index + 1).to_string())],
+                    )
                 });
             }
         };
         if matches!(mode, ReadMode::Strict)
             && (!object.is_object() || object.get("topic").is_none())
         {
-            bail!("Дамп повреждён: неверная запись в строке {}.", index + 1);
+            bail!(Message::new(
+                Key::InvalidDumpLine,
+                vec![Argument::Text((index + 1).to_string())]
+            ));
         }
         lines += 1;
         if !object
@@ -276,7 +287,7 @@ fn coordinates(keys: &BTreeSet<(i32, i32)>) -> String {
         .map(|(x, y)| format!("({x}, {y})"))
         .collect::<Vec<_>>();
     if keys.len() > 12 {
-        values.push(format!("... (+{} more)", keys.len() - 12));
+        values.push(format!("… (+{})", keys.len() - 12));
     }
     values.join(", ")
 }
@@ -325,14 +336,14 @@ fn analyze_events(path: &Path, events: &[Event]) -> Result<Analysis> {
     let visits_by_sub = group_visits(events);
     let (sub_status, points) = best_mesh_phase(&visits_by_sub);
     if points.is_empty() {
-        bail!("В дампе не найдена калибровка стола.");
+        bail!(Message::from(Key::NoBedCalibration));
     }
     let visits = visits_by_sub
         .get(&sub_status)
-        .context("Фаза калибровки не найдена")?;
+        .localized_context(Message::from(Key::NoCalibrationPhase))?;
     let actual = points.keys().copied().collect::<BTreeSet<_>>();
     let Some((expected_axis, expected)) = matching_grid(&actual) else {
-        bail!("Дамп неполный: координаты не соответствуют сетке 11 × 11 или 4 × 4.");
+        bail!(Message::from(Key::UnrecognizedGrid));
     };
     let missing = expected
         .difference(&actual)
@@ -349,29 +360,38 @@ fn analyze_events(path: &Path, events: &[Event]) -> Result<Analysis> {
         .collect::<BTreeSet<_>>();
     let mut errors = Vec::new();
     if !missing.is_empty() {
-        errors.push(format!(
-            "missing {} points: {}",
-            missing.len(),
-            coordinates(&missing)
+        errors.push(Message::new(
+            Key::MissingMeshPoints,
+            vec![
+                Argument::Text(missing.len().to_string()),
+                Argument::Text(coordinates(&missing)),
+            ],
         ));
     }
     if !extra.is_empty() {
-        errors.push(format!(
-            "unexpected {} points: {}",
-            extra.len(),
-            coordinates(&extra)
+        errors.push(Message::new(
+            Key::UnexpectedMeshPoints,
+            vec![
+                Argument::Text(extra.len().to_string()),
+                Argument::Text(coordinates(&extra)),
+            ],
         ));
     }
     if !nonfinite.is_empty() {
-        errors.push(format!("non-finite Z values: {}", coordinates(&nonfinite)));
+        errors.push(Message::new(
+            Key::NonfiniteMeshPoints,
+            vec![Argument::Text(coordinates(&nonfinite))],
+        ));
     }
     if !errors.is_empty() {
-        bail!(
-            "Дамп неполный: Invalid {} × {} mesh; {}",
-            expected_axis.len(),
-            expected_axis.len(),
-            errors.join("; ")
-        );
+        bail!(Message::new(
+            Key::InvalidMesh,
+            vec![
+                Argument::Text(expected_axis.len().to_string()),
+                Argument::Text(expected_axis.len().to_string()),
+                Argument::List(errors)
+            ]
+        ));
     }
 
     let mut records = BTreeMap::<(i32, i32), Map<String, Value>>::new();
@@ -533,11 +553,11 @@ pub fn validate_dump(path: &Path) -> Result<Value> {
 
 pub(crate) fn validate_and_analyze(path: &Path) -> Result<(Value, Analysis)> {
     if !path.is_file() || path.metadata()?.len() == 0 {
-        bail!("Файл дампа отсутствует или пуст. Повторите запись.");
+        bail!(Message::from(Key::MissingOrEmptyDump));
     }
     let (events, lines) = read_events(path, ReadMode::Strict)?;
     if lines == 0 {
-        bail!("Дамп не содержит данных. Повторите запись.");
+        bail!(Message::from(Key::EmptyDump));
     }
     let analysis = analyze_events(path, &events)?;
     let validation = json!({"jsonl_lines": lines, "position_samples": analysis.report["source"]["position_samples"], "mesh_points": analysis.points.len(), "sub_status": analysis.sub_status, "size_bytes": path.metadata()?.len()});

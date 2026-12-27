@@ -4,6 +4,7 @@ use cc2_bed_mesh::capture::{
     Capture, CaptureMode, CompletionState, DumpRecord, TimingEstimate, completion_ready,
     list_dumps, load_timing, record_completed_timing, rename_dump,
 };
+use cc2_bed_mesh::i18n::{Argument, Key, Language, Message};
 use cc2_bed_mesh::printer::{self, DiscoveredPrinter, PrinterStatus};
 use cc2_bed_mesh::{core, profiles};
 use eframe::egui::{
@@ -11,8 +12,9 @@ use eframe::egui::{
     Stroke, Vec2,
 };
 use serde_json::Value;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -66,15 +68,15 @@ enum Page {
 }
 
 enum TaskResult {
-    Connected(Result<PrinterStatus, String>),
-    Discovered(Result<Vec<DiscoveredPrinter>, String>),
-    Status(Result<PrinterStatus, String>),
-    Capture(Result<Capture, String>),
-    AutoLeveling(Result<Capture, String>),
-    CaptureStopped(Result<(PathBuf, u64), String>),
-    CaptureCancelled(Result<PathBuf, String>),
-    Map(Result<(PathBuf, Value, bool), String>),
-    Comparison(Result<(PathBuf, Value, bool), String>),
+    Connected(Result<PrinterStatus>),
+    Discovered(Result<Vec<DiscoveredPrinter>>),
+    Status(Result<PrinterStatus>),
+    Capture(Result<Capture>),
+    AutoLeveling(Result<Capture>),
+    CaptureStopped(Result<(PathBuf, u64)>),
+    CaptureCancelled(Result<PathBuf>),
+    Map(Result<(PathBuf, Value, bool)>),
+    Comparison(Result<(PathBuf, Value, bool)>),
 }
 
 enum ResultKind {
@@ -117,11 +119,58 @@ enum DumpSort {
     NameDescending,
 }
 
+struct PreferenceWriter {
+    worker: io::Result<(Sender<Language>, thread::JoinHandle<()>)>,
+    errors: Receiver<io::Error>,
+}
+
+impl PreferenceWriter {
+    fn new(root: PathBuf, ctx: egui::Context) -> Self {
+        let (sender, receiver) = mpsc::channel::<Language>();
+        let (report_error, errors) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("ui-preferences".into())
+            .spawn(move || {
+                for language in receiver {
+                    if let Err(error) = language.save(&root) {
+                        let _ = report_error.send(error);
+                        ctx.request_repaint();
+                    }
+                }
+            })
+            .map(|worker| (sender, worker));
+        Self { worker, errors }
+    }
+
+    fn save(&self, language: Language) -> Result<()> {
+        self.worker
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), error.to_string()))?
+            .0
+            .send(language)?;
+        Ok(())
+    }
+}
+
+impl Drop for PreferenceWriter {
+    fn drop(&mut self) {
+        if let Ok((sender, worker)) = std::mem::replace(
+            &mut self.worker,
+            Err(io::Error::from(io::ErrorKind::BrokenPipe)),
+        ) {
+            drop(sender);
+            let _ = worker.join();
+        }
+    }
+}
+
 struct Cc2App {
     root: PathBuf,
     page: Page,
     busy: bool,
-    status: String,
+    status: Message,
+    language: Language,
+    preferences: PreferenceWriter,
     status_error: bool,
     receiver: Option<Receiver<TaskResult>>,
     capture: Option<Capture>,
@@ -178,18 +227,22 @@ struct Cc2App {
 }
 
 impl Cc2App {
-    fn new(root: PathBuf) -> Self {
+    fn new(root: PathBuf, language: Language, ctx: egui::Context) -> Self {
+        let preferences = PreferenceWriter::new(root.clone(), ctx);
         let (profiles, status, status_error) = match profiles::load(&root) {
-            Ok(profiles) => (profiles, "Готово к работе".into(), false),
+            Ok(profiles) => (profiles, Key::Ready.into(), false),
             Err(error) => (
                 Vec::new(),
-                format!("Не удалось загрузить профили: {error}. Файл не изменён."),
+                Message::new(Key::LoadProfilesFailed, vec![Argument::Error(error)]),
                 true,
             ),
         };
         let dumps = list_dumps(&root.join("dumps")).unwrap_or_default();
         let timing = load_timing(&root, 11).unwrap_or_else(|error| {
-            core::log(&root, &format!("Статистика времени недоступна: {error}"));
+            core::log(
+                &root,
+                &language.format(Key::TimingUnavailable, &[Argument::Error(error)]),
+            );
             cc2_bed_mesh::capture::default_timing(11)
         });
         Self {
@@ -197,6 +250,8 @@ impl Cc2App {
             page: Page::Capture,
             busy: false,
             status,
+            language,
+            preferences,
             status_error,
             receiver: None,
             capture: None,
@@ -332,7 +387,7 @@ impl Cc2App {
         }
     }
 
-    fn spawn(&mut self, status: &str, task: impl FnOnce() -> TaskResult + Send + 'static) {
+    fn spawn(&mut self, status: Key, task: impl FnOnce() -> TaskResult + Send + 'static) {
         let (sender, receiver) = mpsc::channel();
         self.receiver = Some(receiver);
         self.busy = true;
@@ -347,13 +402,14 @@ impl Cc2App {
             self.receiver = None;
             self.busy = false;
             self.set_status(
-                format!("Не удалось запустить фоновую задачу: {error}"),
+                Message::new(Key::WorkerStartFailed, vec![Argument::Error(error.into())]),
                 true,
             );
         }
     }
 
     fn process_tasks(&mut self) {
+        let language = self.language;
         let result = self
             .receiver
             .as_ref()
@@ -365,7 +421,7 @@ impl Cc2App {
             TaskResult::Connected(Ok(printer_status)) => {
                 self.connected = true;
                 self.printer_status = Some(printer_status);
-                self.status = "Подключение успешно. Состояние принтера получено.".into();
+                self.status = Key::Connected.into();
                 if self.save_profile {
                     match profiles::save(&self.root, &self.host, &self.profile_name, &self.password)
                     {
@@ -377,12 +433,15 @@ impl Cc2App {
                                     .position(|profile| profile.host == self.host.trim());
                             }
                             Err(error) => self.set_status(
-                                format!("Профиль сохранён, но список не обновлён: {error}"),
+                                Message::new(
+                                    Key::ProfileSavedReloadFailed,
+                                    vec![Argument::Error(error)],
+                                ),
                                 true,
                             ),
                         },
                         Err(error) => self.set_status(
-                            format!("Подключено, но профиль не сохранён: {error}"),
+                            Message::new(Key::ConnectedSaveFailed, vec![Argument::Error(error)]),
                             true,
                         ),
                     }
@@ -391,47 +450,59 @@ impl Cc2App {
             TaskResult::Connected(Err(error)) => {
                 self.connected = false;
                 self.printer_status = None;
-                self.set_status(format!("Ошибка подключения: {error}"), true)
+                self.set_status(
+                    Message::new(Key::ConnectionFailed, vec![Argument::Error(error)]),
+                    true,
+                )
             }
             TaskResult::Discovered(Ok(printers)) => {
                 self.status = if printers.is_empty() {
-                    "Принтеры не найдены. Проверьте LAN Only Mode и локальную сеть.".into()
+                    Key::NoPrinters.into()
                 } else {
-                    format!("Найдено принтеров: {}.", printers.len())
+                    Message::new(
+                        Key::PrintersFound,
+                        vec![Argument::Text(printers.len().to_string())],
+                    )
                 };
                 self.discovered = printers;
             }
-            TaskResult::Discovered(Err(error)) => {
-                self.set_status(format!("Ошибка поиска: {error}"), true)
-            }
+            TaskResult::Discovered(Err(error)) => self.set_status(
+                Message::new(Key::DiscoveryFailed, vec![Argument::Error(error)]),
+                true,
+            ),
             TaskResult::Status(Ok(printer_status)) => {
-                self.status = format!("Состояние: {}.", printer_status.state_name());
+                self.status = Message::new(
+                    Key::PrinterState,
+                    vec![Argument::Key(printer_status.state_key())],
+                );
                 self.printer_status = Some(printer_status);
                 self.connected = true;
             }
-            TaskResult::Status(Err(error)) => {
-                self.set_status(format!("Не удалось получить состояние: {error}"), true)
-            }
+            TaskResult::Status(Err(error)) => self.set_status(
+                Message::new(Key::StatusFailed, vec![Argument::Error(error)]),
+                true,
+            ),
             TaskResult::Capture(Ok(capture)) => {
                 self.capture = Some(capture);
                 self.page = Page::Capture;
-                self.status = "Запись выполняется. Запустите автовыравнивание на принтере.".into();
+                self.status = Key::ManualRecordingStarted.into();
             }
-            TaskResult::Capture(Err(error)) => {
-                self.set_status(format!("Не удалось начать запись: {error}"), true)
-            }
+            TaskResult::Capture(Err(error)) => self.set_status(
+                Message::new(Key::RecordingStartFailed, vec![Argument::Error(error)]),
+                true,
+            ),
             TaskResult::AutoLeveling(Ok(capture)) => {
                 self.capture = Some(capture);
                 self.page = Page::Capture;
-                self.status =
-                    "Автовыравнивание запущено. Дождитесь завершения и постройте карту.".into();
+                self.status = Key::LevelingStarted.into();
                 if let Some(status) = self.printer_status.as_mut() {
                     status.state = 5;
                 }
             }
-            TaskResult::AutoLeveling(Err(error)) => {
-                self.set_status(format!("Автовыравнивание не запущено: {error}"), true)
-            }
+            TaskResult::AutoLeveling(Err(error)) => self.set_status(
+                Message::new(Key::LevelingStartFailed, vec![Argument::Error(error)]),
+                true,
+            ),
             TaskResult::CaptureStopped(Ok((directory, duration_seconds))) => {
                 let expected_points = if self.target_grid == 4 { 16 } else { 121 };
                 if self.detected_points == expected_points {
@@ -442,25 +513,25 @@ impl Cc2App {
                         Ok(timing) => self.timing = timing,
                         Err(error) => core::log(
                             &self.root,
-                            &format!("Не удалось сохранить длительность замера: {error}"),
+                            &language.format(Key::SaveTimingFailed, &[Argument::Error(error)]),
                         ),
                     }
                 }
                 self.refresh_dumps();
                 self.analyze(directory.join("config_dump.jsonl"));
             }
-            TaskResult::CaptureStopped(Err(error)) => {
-                self.set_status(format!("Дамп не прошёл проверку: {error}"), true)
-            }
+            TaskResult::CaptureStopped(Err(error)) => self.set_status(
+                Message::new(Key::DumpValidationFailed, vec![Argument::Error(error)]),
+                true,
+            ),
             TaskResult::CaptureCancelled(result) => {
                 self.refresh_dumps();
                 match result {
-                    Ok(_) => {
-                        self.status = "Запись отменена; дамп сохранён как незавершённый.".into()
-                    }
-                    Err(error) => {
-                        self.set_status(format!("Ошибка при отмене записи: {error}"), true)
-                    }
+                    Ok(_) => self.status = Key::RecordingCancelled.into(),
+                    Err(error) => self.set_status(
+                        Message::new(Key::CancelRecordingFailed, vec![Argument::Error(error)]),
+                        true,
+                    ),
                 }
             }
             TaskResult::Map(Ok((directory, report, reused))) => {
@@ -480,17 +551,18 @@ impl Cc2App {
                         self.map_mode = MapMode::Absolute;
                         self.page = Page::Result;
                         self.status = if reused {
-                            "Открыт готовый результат без создания дубликата.".into()
+                            Key::MapReused.into()
                         } else {
-                            "Карта успешно сформирована.".into()
+                            Key::MapCreated.into()
                         };
                     }
-                    _ => self.set_status("Отчёт карты имеет неизвестный формат.".into(), true),
+                    _ => self.set_status(Key::UnknownMapFormat.into(), true),
                 }
             }
-            TaskResult::Map(Err(error)) => {
-                self.set_status(format!("Ошибка анализа: {error}"), true)
-            }
+            TaskResult::Map(Err(error)) => self.set_status(
+                Message::new(Key::AnalysisFailed, vec![Argument::Error(error)]),
+                true,
+            ),
             TaskResult::Comparison(Ok((directory, report, reused))) => {
                 let first = MeshData::from_comparison_report(&report, "first_z_mm");
                 let second = MeshData::from_comparison_report(&report, "second_z_mm");
@@ -514,73 +586,58 @@ impl Cc2App {
                         self.relative = false;
                         self.page = Page::Result;
                         self.status = if reused {
-                            "Открыто готовое сравнение.".into()
+                            Key::ComparisonReused.into()
                         } else {
-                            "Сравнение успешно создано.".into()
+                            Key::ComparisonCreated.into()
                         };
                     }
-                    _ => self.set_status("Отчёт сравнения имеет неизвестный формат.".into(), true),
+                    _ => self.set_status(Key::UnknownComparisonFormat.into(), true),
                 }
             }
-            TaskResult::Comparison(Err(error)) => {
-                self.set_status(format!("Ошибка сравнения: {error}"), true)
-            }
+            TaskResult::Comparison(Err(error)) => self.set_status(
+                Message::new(Key::ComparisonFailed, vec![Argument::Error(error)]),
+                true,
+            ),
         }
     }
 
-    fn set_status(&mut self, text: String, error: bool) {
+    fn set_status(&mut self, text: Message, error: bool) {
         self.status = text;
         self.status_error = error;
     }
 
     fn analyze(&mut self, path: PathBuf) {
+        let language = self.language;
         let root = self.root.clone();
-        self.spawn(
-            "Анализ дампа и построение карты…",
-            move || {
-                TaskResult::Map(
-                    core::analyze_or_reuse(&root, &path).map_err(|error| error.to_string()),
-                )
-            },
-        );
+        self.spawn(Key::AnalyzingDump, move || {
+            TaskResult::Map(core::analyze_or_reuse(&root, &path, language))
+        });
     }
 
     fn compare(&mut self) {
+        let language = self.language;
         let (Some(first), Some(second)) = (self.first_dump.clone(), self.second_dump.clone())
         else {
             return;
         };
         let root = self.root.clone();
-        self.spawn("Сравнение замеров…", move || {
-            TaskResult::Comparison(
-                core::compare_or_reuse(&root, &first, &second).map_err(|error| error.to_string()),
-            )
+        self.spawn(Key::Comparing, move || {
+            TaskResult::Comparison(core::compare_or_reuse(&root, &first, &second, language))
         });
     }
 
     fn connect(&mut self) {
         let host = self.host.clone();
         let password = self.password.clone();
-        self.spawn(
-            "Подключение и чтение состояния принтера…",
-            move || {
-                TaskResult::Connected(
-                    printer::fetch_status(&host, &password).map_err(|error| error.to_string()),
-                )
-            },
-        );
+        self.spawn(Key::Connecting, move || {
+            TaskResult::Connected(printer::fetch_status(&host, &password))
+        });
     }
 
     fn discover_printers(&mut self) {
-        self.spawn(
-            "Поиск принтеров в локальной сети…",
-            || {
-                TaskResult::Discovered(
-                    printer::discover(Duration::from_secs(3), None)
-                        .map_err(|error| error.to_string()),
-                )
-            },
-        );
+        self.spawn(Key::Discovering, || {
+            TaskResult::Discovered(printer::discover(Duration::from_secs(3), None))
+        });
     }
 
     fn select_discovered(&mut self, index: usize) {
@@ -598,14 +655,9 @@ impl Cc2App {
     fn refresh_printer_status(&mut self) {
         let host = self.host.clone();
         let password = self.password.clone();
-        self.spawn(
-            "Обновление состояния принтера…",
-            move || {
-                TaskResult::Status(
-                    printer::fetch_status(&host, &password).map_err(|error| error.to_string()),
-                )
-            },
-        );
+        self.spawn(Key::RefreshingStatus, move || {
+            TaskResult::Status(printer::fetch_status(&host, &password))
+        });
     }
 
     fn start_capture(&mut self) {
@@ -615,15 +667,18 @@ impl Cc2App {
         self.target_grid = 11;
         self.capture_soak_seconds = 0;
         self.reset_completion();
-        self.spawn("Создание MQTT-записи…", move || {
-            TaskResult::Capture(
-                Capture::start(&dumps, &host, &password, CaptureMode::Manual { grid: 11 })
-                    .map_err(|error| error.to_string()),
-            )
+        self.spawn(Key::StartingRecording, move || {
+            TaskResult::Capture(Capture::start(
+                &dumps,
+                &host,
+                &password,
+                CaptureMode::Manual { grid: 11 },
+            ))
         });
     }
 
     fn start_auto_leveling(&mut self) {
+        let language = self.language;
         let dumps = self.root.join("dumps");
         let host = self.host.clone();
         let password = self.password.clone();
@@ -633,46 +688,50 @@ impl Cc2App {
         self.target_grid = grid;
         self.capture_soak_seconds = u64::from(soak_minutes) * 60;
         self.reset_completion();
-        self.spawn(
-            "Проверка состояния, загрузка G-code и запуск выравнивания…",
-            move || {
-                TaskResult::AutoLeveling((|| {
-                    let capture = Capture::start(
-                        &dumps,
-                        &host,
-                        &password,
-                        CaptureMode::Automatic {
-                            grid,
-                            soak_minutes,
-                            bed_temperature,
-                        },
-                    )
-                    .map_err(|error| error.to_string())?;
-                    match printer::start_auto_leveling(
-                        &host,
-                        &password,
+        self.spawn(Key::StartingLeveling, move || {
+            TaskResult::AutoLeveling((|| {
+                let capture = Capture::start(
+                    &dumps,
+                    &host,
+                    &password,
+                    CaptureMode::Automatic {
                         grid,
                         soak_minutes,
                         bed_temperature,
-                    ) {
-                        Ok(()) => {
-                            core::log(
-                                dumps.parent().unwrap_or(&dumps),
-                                &format!("Запущено автовыравнивание {grid} × {grid}, стол {bed_temperature} °C, выдержка {soak_minutes} мин"),
-                            );
-                            Ok(capture)
-                        }
-                        Err(error) => {
-                            let _ = capture.cancel();
-                            Err(error.to_string())
-                        }
+                    },
+                )?;
+                match printer::start_auto_leveling(
+                    &host,
+                    &password,
+                    grid,
+                    soak_minutes,
+                    bed_temperature,
+                ) {
+                    Ok(()) => {
+                        core::log(
+                            dumps.parent().unwrap_or(&dumps),
+                            &language.format(
+                                Key::LevelingLog,
+                                &[
+                                    Argument::Text(grid.to_string()),
+                                    Argument::Text(bed_temperature.to_string()),
+                                    Argument::Text(soak_minutes.to_string()),
+                                ],
+                            ),
+                        );
+                        Ok(capture)
                     }
-                })())
-            },
-        );
+                    Err(error) => {
+                        let _ = capture.cancel();
+                        Err(error)
+                    }
+                }
+            })())
+        });
     }
 
     fn reset_completion(&mut self) {
+        let language = self.language;
         self.last_capture_check = None;
         self.completion_candidate = None;
         self.completion_signature = None;
@@ -680,7 +739,7 @@ impl Cc2App {
         self.timing = load_timing(&self.root, self.target_grid).unwrap_or_else(|error| {
             core::log(
                 &self.root,
-                &format!("Статистика времени недоступна: {error}"),
+                &language.format(Key::TimingUnavailable, &[Argument::Error(error)]),
             );
             cc2_bed_mesh::capture::default_timing(self.target_grid)
         });
@@ -739,27 +798,23 @@ impl Cc2App {
                 stable_seconds,
             })
         {
-            self.status =
-                "Сетка завершена, принтер свободен. Запись останавливается автоматически.".into();
+            self.status = Key::AutoStopping.into();
             self.stop_capture();
         }
     }
 
     fn stop_capture(&mut self) {
         if let Some(capture) = self.capture.take() {
-            self.spawn(
-                "Остановка записи и проверка дампа…",
-                move || {
-                    TaskResult::CaptureStopped(capture.stop().map_err(|error| error.to_string()))
-                },
-            );
+            self.spawn(Key::StoppingRecording, move || {
+                TaskResult::CaptureStopped(capture.stop())
+            });
         }
     }
 
     fn cancel_capture(&mut self) {
         if let Some(capture) = self.capture.take() {
-            self.spawn("Отмена записи…", move || {
-                TaskResult::CaptureCancelled(capture.cancel().map_err(|error| error.to_string()))
+            self.spawn(Key::CancelingRecording, move || {
+                TaskResult::CaptureCancelled(capture.cancel())
             });
         }
     }
@@ -770,13 +825,16 @@ impl Cc2App {
     }
 
     fn sort_dumps(&mut self) {
+        let language = self.language;
         match self.dump_sort {
             DumpSort::Newest => self.dumps.sort_by(|a, b| b.created_at.cmp(&a.created_at)),
             DumpSort::Oldest => self.dumps.sort_by(|a, b| a.created_at.cmp(&b.created_at)),
-            DumpSort::NameAscending => self.dumps.sort_by_key(|record| record.name.to_lowercase()),
-            DumpSort::NameDescending => self
+            DumpSort::NameAscending => self
                 .dumps
-                .sort_by_key(|record| std::cmp::Reverse(record.name.to_lowercase())),
+                .sort_by_key(|record| record.display_name(language).to_lowercase()),
+            DumpSort::NameDescending => self.dumps.sort_by_key(|record| {
+                std::cmp::Reverse(record.display_name(language).to_lowercase())
+            }),
         }
     }
 
@@ -793,6 +851,7 @@ impl Cc2App {
 
     fn pick_dump(&mut self, target: Option<usize>) {
         if let Some(path) = rfd::FileDialog::new()
+            .set_title(Key::ChooseJsonl.text(self.language))
             .add_filter("MQTT JSONL", &["jsonl"])
             .pick_file()
         {
@@ -809,7 +868,10 @@ impl Cc2App {
 
     fn open_path(&mut self, path: impl AsRef<Path>) {
         if let Err(error) = open::that(path.as_ref()) {
-            self.set_status(format!("Не удалось открыть путь: {error}"), true);
+            self.set_status(
+                Message::new(Key::OpenPathFailed, vec![Argument::Error(error.into())]),
+                true,
+            );
         }
     }
 
@@ -828,18 +890,19 @@ impl Cc2App {
         }) {
             self.selected_dump = Some(path);
             self.page = Page::Dumps;
-            self.status = "Файл добавлен. Нажмите «Построить карту».".into();
+            self.status = Key::DumpAdded.into();
         }
     }
 
     fn page_title(&self) -> &'static str {
+        let language = self.language;
         match self.page {
-            Page::Capture => "Новый замер",
-            Page::Dumps => "Дампы",
-            Page::Compare => "Сравнение замеров",
-            Page::Result => "Карта стола",
-            Page::Logs => "Журнал операций",
-            Page::Help => "Справка",
+            Page::Capture => Key::NewMeasurement.text(language),
+            Page::Dumps => Key::Dumps.text(language),
+            Page::Compare => Key::CompareMeasurements.text(language),
+            Page::Result => Key::BedMap.text(language),
+            Page::Logs => Key::ActivityLog.text(language),
+            Page::Help => Key::Help.text(language),
         }
     }
 }
@@ -924,11 +987,11 @@ fn configure_style(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
-pub fn run() -> Result<()> {
+pub fn run(language: Language) -> Result<()> {
     let root = core::application_root();
     core::ensure_directories(&root)?;
     let recovered = cc2_bed_mesh::capture::recover_unfinished(&root.join("dumps"))?;
-    core::log(&root, "Графическое приложение Rust запущено");
+    core::log(&root, Key::StartupLog.text(language));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
@@ -940,9 +1003,12 @@ pub fn run() -> Result<()> {
         options,
         Box::new(move |creation| {
             configure_style(&creation.egui_ctx);
-            let mut app = Cc2App::new(root);
+            let mut app = Cc2App::new(root, language, creation.egui_ctx.clone());
             if recovered > 0 {
-                app.status = format!("Обнаружены незавершённые записи: {recovered}");
+                app.status = Message::new(
+                    Key::RecoveredRecordings,
+                    vec![Argument::Text(recovered.to_string())],
+                );
             }
             Ok(Box::new(app))
         }),
@@ -956,6 +1022,13 @@ impl eframe::App for Cc2App {
         self.process_tasks();
         self.check_capture_completion();
         self.handle_dropped_files(ctx);
+        if let Ok(error) = self.preferences.errors.try_recv() {
+            self.set_status(
+                Message::new(Key::SaveLanguageFailed, vec![Argument::Error(error.into())]),
+                true,
+            );
+        }
+        let language = self.language;
 
         egui::SidePanel::left("navigation")
             .exact_width(208.0)
@@ -971,12 +1044,12 @@ impl eframe::App for Cc2App {
                 );
                 ui.add_space(SPACE_3XL);
                 let items = [
-                    (Page::Capture, "Новый замер"),
-                    (Page::Dumps, "Дампы"),
-                    (Page::Compare, "Сравнение"),
-                    (Page::Result, "Карта стола"),
-                    (Page::Logs, "Журнал"),
-                    (Page::Help, "Справка"),
+                    (Page::Capture, Key::NewMeasurement.text(language)),
+                    (Page::Dumps, Key::Dumps.text(language)),
+                    (Page::Compare, Key::Comparison.text(language)),
+                    (Page::Result, Key::BedMap.text(language)),
+                    (Page::Logs, Key::Logs.text(language)),
+                    (Page::Help, Key::Help.text(language)),
                 ];
                 for (page, label) in items {
                     let selected = self.page == page;
@@ -997,15 +1070,38 @@ impl eframe::App for Cc2App {
                     ui.add_space(4.0);
                 }
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+                    let mut selected = language;
+                    ComboBox::from_id_salt("interface_language")
+                        .selected_text(language.native_name())
+                        .show_ui(ui, |ui| {
+                            for choice in [Language::Ru, Language::En] {
+                                ui.selectable_value(&mut selected, choice, choice.native_name());
+                            }
+                        });
+                    ui.label(RichText::new(Key::LanguageSetting.text(language)).color(MUTED));
+                    if selected != language {
+                        self.language = selected;
+                        self.sort_dumps();
+                        if let Err(error) = self.preferences.save(selected) {
+                            self.set_status(
+                                Message::new(Key::SaveLanguageFailed, vec![Argument::Error(error)]),
+                                true,
+                            );
+                        }
+                        ctx.request_repaint();
+                    }
                     ui.label(
-                        RichText::new(format!("Версия {}", env!("CARGO_PKG_VERSION")))
-                            .size(FONT_CAPTION)
-                            .color(MUTED),
+                        RichText::new(language.format(
+                            Key::Version,
+                            &[Argument::Text(env!("CARGO_PKG_VERSION").to_owned())],
+                        ))
+                        .size(FONT_CAPTION)
+                        .color(MUTED),
                     );
                     if self.capture.is_some() {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("●").color(SUCCESS));
-                            ui.label(RichText::new("Идёт запись").color(SUCCESS));
+                            ui.label(RichText::new(Key::Recording.text(language)).color(SUCCESS));
                         });
                     }
                 });
@@ -1026,7 +1122,11 @@ impl eframe::App for Cc2App {
                         ui.spinner();
                     }
                     let color = if self.status_error { ERROR } else { MUTED };
-                    ui.label(RichText::new(&self.status).size(FONT_CAPTION).color(color));
+                    ui.label(
+                        RichText::new(self.status.render(self.language))
+                            .size(FONT_CAPTION)
+                            .color(color),
+                    );
                 });
                 ui.add_space(SPACE_XXL);
                 match self.page {
@@ -1058,158 +1158,295 @@ impl eframe::App for Cc2App {
 
 impl Cc2App {
     fn show_capture(&mut self, ui: &mut egui::Ui) {
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            if self.capture.is_some() {
-                self.show_recording(ui);
-                return;
-            }
-            section_heading(ui, "Подключение к принтеру", "Найдите CC2 в сети или выберите сохранённый профиль. На принтере включите LAN Only Mode.");
-            card(ui, |ui| {
-                let form_width = FORM_WIDTH.min(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Принтеры в сети").strong().color(TEXT));
-                    if ui.add_enabled(!self.busy, secondary_button("Найти принтеры")).clicked() {
-                        self.discover_printers();
-                    }
-                });
-                if !self.discovered.is_empty() {
-                    let mut selected = None;
-                    for (index, printer) in self.discovered.iter().enumerate() {
-                        if ui.add(secondary_button(&format!("{} · {} · {}", printer.name, printer.model, printer.host))).clicked() {
-                            selected = Some(index);
-                        }
-                    }
-                    if let Some(index) = selected {
-                        self.select_discovered(index);
-                    }
+        let language = self.language;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if self.capture.is_some() {
+                    self.show_recording(ui);
+                    return;
                 }
-                ui.add_space(SPACE_M);
-                ui.label(RichText::new("Сохранённые принтеры").strong().color(TEXT));
-                let selected_text = self.selected_profile.and_then(|index| self.profiles.get(index)).map(|profile| profile.name.clone()).unwrap_or_else(|| "Выбрать профиль".into());
-                let mut selection = None;
-                ComboBox::from_id_salt("printer_profiles")
-                    .selected_text(selected_text)
-                    .width(form_width)
-                    .show_ui(ui, |ui| {
-                        for (index, profile) in self.profiles.iter().enumerate() {
-                            if ui.selectable_label(self.selected_profile == Some(index), format!("{} · {}", profile.name, profile.host)).clicked() {
-                                selection = Some(index);
+                section_heading(
+                    ui,
+                    Key::PrinterConnection.text(language),
+                    Key::PrinterConnectionHint.text(language),
+                );
+                card(ui, |ui| {
+                    let form_width = FORM_WIDTH.min(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(Key::NetworkPrinters.text(language))
+                                .strong()
+                                .color(TEXT),
+                        );
+                        if ui
+                            .add_enabled(
+                                !self.busy,
+                                secondary_button(Key::FindPrinters.text(language)),
+                            )
+                            .clicked()
+                        {
+                            self.discover_printers();
+                        }
+                    });
+                    if !self.discovered.is_empty() {
+                        let mut selected = None;
+                        for (index, printer) in self.discovered.iter().enumerate() {
+                            if ui
+                                .add(secondary_button(&format!(
+                                    "{} · {} · {}",
+                                    printer.name, printer.model, printer.host
+                                )))
+                                .clicked()
+                            {
+                                selected = Some(index);
                             }
                         }
-                    });
-                if let Some(index) = selection {
-                    self.select_profile(index);
-                }
-                ui.add_space(SPACE_M);
-                ui.label(RichText::new("IP-адрес").color(MUTED));
-                ui.add_enabled(!self.busy, egui::TextEdit::singleline(&mut self.host).hint_text("Например, 192.168.1.102").desired_width(form_width));
-                ui.label(RichText::new("Пароль").color(MUTED));
-                ui.add_enabled(!self.busy, egui::TextEdit::singleline(&mut self.password).password(true).hint_text("Пароль LAN-режима").desired_width(form_width));
-                ui.label(RichText::new("Название профиля").color(MUTED));
-                ui.add_enabled(!self.busy, egui::TextEdit::singleline(&mut self.profile_name).hint_text("Необязательно").desired_width(form_width));
-                ui.checkbox(&mut self.save_profile, "Сохранить принтер и зашифровать пароль через Windows DPAPI");
-                ui.add_space(SPACE_M);
-                if ui.add_enabled(!self.busy && !self.host.trim().is_empty() && !self.password.is_empty(), primary_button("Подключить и прочитать состояние")).clicked() {
-                    self.connected = false;
-                    self.connect();
-                }
-            });
-            ui.add_space(SPACE_L);
-            if let Some(printer_status) = self.printer_status.clone() {
-                card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Состояние принтера").size(FONT_SECTION).strong().color(TEXT));
-                        ui.label(RichText::new(printer_status.state_name()).size(FONT_SECTION).color(if printer_status.is_idle() { SUCCESS } else { WARNING }));
-                        if ui.add_enabled(!self.busy, secondary_button("Обновить")).clicked() {
-                            self.refresh_printer_status();
+                        if let Some(index) = selected {
+                            self.select_discovered(index);
                         }
-                    });
-                    ui.label(RichText::new(format!(
-                        "Сопло: {:.1} / {:.0} °C    Стол: {:.1} / {:.0} °C    Код этапа: {}",
-                        printer_status.nozzle_temperature.unwrap_or(0.0),
-                        printer_status.nozzle_target.unwrap_or(0.0),
-                        printer_status.bed_temperature.unwrap_or(0.0),
-                        printer_status.bed_target.unwrap_or(0.0),
-                        printer_status.sub_state
-                    )).color(MUTED));
+                    }
+                    ui.add_space(SPACE_M);
+                    ui.label(
+                        RichText::new(Key::SavedPrinters.text(language))
+                            .strong()
+                            .color(TEXT),
+                    );
+                    let selected_text = self
+                        .selected_profile
+                        .and_then(|index| self.profiles.get(index))
+                        .map(|profile| profile.name.clone())
+                        .unwrap_or_else(|| Key::ChooseProfile.text(language).into());
+                    let mut selection = None;
+                    ComboBox::from_id_salt("printer_profiles")
+                        .selected_text(selected_text)
+                        .width(form_width)
+                        .show_ui(ui, |ui| {
+                            for (index, profile) in self.profiles.iter().enumerate() {
+                                if ui
+                                    .selectable_label(
+                                        self.selected_profile == Some(index),
+                                        format!("{} · {}", profile.name, profile.host),
+                                    )
+                                    .clicked()
+                                {
+                                    selection = Some(index);
+                                }
+                            }
+                        });
+                    if let Some(index) = selection {
+                        self.select_profile(index);
+                    }
+                    ui.add_space(SPACE_M);
+                    ui.label(RichText::new(Key::IpAddress.text(language)).color(MUTED));
+                    ui.add_enabled(
+                        !self.busy,
+                        egui::TextEdit::singleline(&mut self.host)
+                            .hint_text(Key::IpExample.text(language))
+                            .desired_width(form_width),
+                    );
+                    ui.label(RichText::new(Key::Password.text(language)).color(MUTED));
+                    ui.add_enabled(
+                        !self.busy,
+                        egui::TextEdit::singleline(&mut self.password)
+                            .password(true)
+                            .hint_text(Key::LanPassword.text(language))
+                            .desired_width(form_width),
+                    );
+                    ui.label(RichText::new(Key::ProfileName.text(language)).color(MUTED));
+                    ui.add_enabled(
+                        !self.busy,
+                        egui::TextEdit::singleline(&mut self.profile_name)
+                            .hint_text(Key::Optional.text(language))
+                            .desired_width(form_width),
+                    );
+                    ui.checkbox(&mut self.save_profile, Key::SavePrinter.text(language));
+                    ui.add_space(SPACE_M);
+                    if ui
+                        .add_enabled(
+                            !self.busy && !self.host.trim().is_empty() && !self.password.is_empty(),
+                            primary_button(Key::ConnectReadStatus.text(language)),
+                        )
+                        .clicked()
+                    {
+                        self.connected = false;
+                        self.connect();
+                    }
                 });
                 ui.add_space(SPACE_L);
-            }
-            card(ui, |ui| {
-                ui.label(RichText::new("Автоматический замер").size(FONT_SECTION).strong().color(TEXT));
-                ui.label(RichText::new("Приложение запишет дамп, загрузит служебный G-code и запустит выравнивание.").color(MUTED));
-                ui.add_space(SPACE_S);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Сетка:");
-                    ui.selectable_value(&mut self.grid_size, 11, "11 × 11 · 121 точка · сохраняется в принтере");
-                    ui.selectable_value(&mut self.grid_size, 4, "4 × 4 · 16 точек · быстрый диагностический замер");
-                });
-                ui.add_space(SPACE_S);
-                ui.style_mut().spacing.slider_width = 320.0;
-                egui::Grid::new("measurement_settings")
-                    .num_columns(2)
-                    .spacing([SPACE_L, SPACE_M])
-                    .show(ui, |ui| {
-                        ui.label("Температура стола:");
-                        ui.add_sized(
-                            [320.0, BUTTON_HEIGHT],
-                            egui::Slider::new(&mut self.bed_temperature, 0..=120).suffix(" °C"),
+                if let Some(printer_status) = self.printer_status.clone() {
+                    card(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(Key::PrinterStatus.text(language))
+                                    .size(FONT_SECTION)
+                                    .strong()
+                                    .color(TEXT),
+                            );
+                            ui.label(
+                                RichText::new(printer_status.state_key().text(language))
+                                    .size(FONT_SECTION)
+                                    .color(if printer_status.is_idle() {
+                                        SUCCESS
+                                    } else {
+                                        WARNING
+                                    }),
+                            );
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    secondary_button(Key::Refresh.text(language)),
+                                )
+                                .clicked()
+                            {
+                                self.refresh_printer_status();
+                            }
+                        });
+                        ui.label(
+                            RichText::new(language.format(
+                                Key::PrinterTemperatures,
+                                &[
+                                    Argument::Text(format!(
+                                        "{:.1}",
+                                        printer_status.nozzle_temperature.unwrap_or(0.0)
+                                    )),
+                                    Argument::Text(format!(
+                                        "{:.0}",
+                                        printer_status.nozzle_target.unwrap_or(0.0)
+                                    )),
+                                    Argument::Text(format!(
+                                        "{:.1}",
+                                        printer_status.bed_temperature.unwrap_or(0.0)
+                                    )),
+                                    Argument::Text(format!(
+                                        "{:.0}",
+                                        printer_status.bed_target.unwrap_or(0.0)
+                                    )),
+                                    Argument::Text(printer_status.sub_state.to_string()),
+                                ],
+                            ))
+                            .color(MUTED),
                         );
-                        ui.end_row();
-                        ui.label("Выдержка после нагрева:");
-                        ui.add_sized(
-                            [320.0, BUTTON_HEIGHT],
-                            egui::Slider::new(&mut self.soak_minutes, 0..=60).suffix(" мин"),
-                        );
-                        ui.end_row();
                     });
-                ui.add_space(SPACE_S);
-                ui.checkbox(
-                    &mut self.auto_finish,
-                    "Автоматически завершить запись после полной сетки и возврата принтера в свободное состояние",
-                );
-                ui.label(RichText::new("Выдержка начинается после достижения выбранной температуры. При 0 °C нагрев не выполняется. Настройки применяются к автоматическому замеру.").color(MUTED));
-                ui.add_space(SPACE_S);
-                ui.horizontal_wrapped(|ui| {
-                    if ui.add_enabled(!self.busy && self.connected, primary_button("Запустить выравнивание и запись")).clicked() {
-                        self.confirm_auto_leveling = true;
-                    }
-                    if ui.add_enabled(!self.busy && self.connected, secondary_button("Только запись вручную")).clicked() {
-                        self.start_capture();
-                    }
-                });
-                ui.label(RichText::new("Перед автоматическим запуском приложение повторно проверит, что принтер свободен. Уберите модели и посторонние предметы со стола.").color(WARNING));
-            });
-            ui.add_space(SPACE_L);
-            if self.selected_profile.is_some() {
+                    ui.add_space(SPACE_L);
+                }
                 card(ui, |ui| {
-                    ui.label(RichText::new("Управление профилем").strong().color(TEXT));
+                    ui.label(
+                        RichText::new(Key::AutomaticMeasurement.text(language))
+                            .size(FONT_SECTION)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new(Key::AutomaticMeasurementHint.text(language)).color(MUTED),
+                    );
+                    ui.add_space(SPACE_S);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add(secondary_button("Сохранить название")).clicked() {
-                            match profiles::rename(&self.root, &self.host, &self.profile_name) {
-                                Ok(()) => match self.reload_profiles() {
-                                    Ok(()) => self.set_status(
-                                        "Название профиля сохранено.".into(),
-                                        false,
-                                    ),
+                        ui.label(Key::Grid.text(language));
+                        ui.selectable_value(
+                            &mut self.grid_size,
+                            11,
+                            Key::StandardGrid.text(language),
+                        );
+                        ui.selectable_value(&mut self.grid_size, 4, Key::QuickGrid.text(language));
+                    });
+                    ui.add_space(SPACE_S);
+                    ui.style_mut().spacing.slider_width = 320.0;
+                    egui::Grid::new("measurement_settings")
+                        .num_columns(2)
+                        .spacing([SPACE_L, SPACE_M])
+                        .show(ui, |ui| {
+                            ui.label(Key::BedTemperature.text(language));
+                            ui.add_sized(
+                                [320.0, BUTTON_HEIGHT],
+                                egui::Slider::new(&mut self.bed_temperature, 0..=120).suffix(" °C"),
+                            );
+                            ui.end_row();
+                            ui.label(Key::HeatSoak.text(language));
+                            ui.add_sized(
+                                [320.0, BUTTON_HEIGHT],
+                                egui::Slider::new(&mut self.soak_minutes, 0..=60)
+                                    .suffix(Key::MinutesSuffix.text(language)),
+                            );
+                            ui.end_row();
+                        });
+                    ui.add_space(SPACE_S);
+                    ui.checkbox(&mut self.auto_finish, Key::AutoFinishHint.text(language));
+                    ui.label(RichText::new(Key::HeatSoakHint.text(language)).color(MUTED));
+                    ui.add_space(SPACE_S);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                !self.busy && self.connected,
+                                primary_button(Key::StartLevelingAndRecording.text(language)),
+                            )
+                            .clicked()
+                        {
+                            self.confirm_auto_leveling = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !self.busy && self.connected,
+                                secondary_button(Key::ManualRecording.text(language)),
+                            )
+                            .clicked()
+                        {
+                            self.start_capture();
+                        }
+                    });
+                    ui.label(
+                        RichText::new(Key::StartLevelingWarning.text(language)).color(WARNING),
+                    );
+                });
+                ui.add_space(SPACE_L);
+                if self.selected_profile.is_some() {
+                    card(ui, |ui| {
+                        ui.label(
+                            RichText::new(Key::ManageProfile.text(language))
+                                .strong()
+                                .color(TEXT),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add(secondary_button(Key::SaveName.text(language)))
+                                .clicked()
+                            {
+                                match profiles::rename(&self.root, &self.host, &self.profile_name) {
+                                    Ok(()) => match self.reload_profiles() {
+                                        Ok(()) => {
+                                            self.set_status(Key::ProfileNameSaved.into(), false)
+                                        }
+                                        Err(error) => self.set_status(
+                                            Message::new(
+                                                Key::ProfileRenameReloadFailed,
+                                                vec![Argument::Error(error)],
+                                            ),
+                                            true,
+                                        ),
+                                    },
                                     Err(error) => self.set_status(
-                                        format!("Название сохранено, но список не обновлён: {error}"),
+                                        Message::new(
+                                            Key::ProfileRenameFailed,
+                                            vec![Argument::Error(error)],
+                                        ),
                                         true,
                                     ),
-                                },
-                                Err(error) => self.set_status(format!("Не удалось переименовать профиль: {error}"), true),
+                                }
                             }
-                        }
-                        if ui.add(danger_button("Удалить профиль")).clicked() {
-                            self.confirm_delete_profile = true;
-                        }
+                            if ui
+                                .add(danger_button(Key::DeleteProfile.text(language)))
+                                .clicked()
+                            {
+                                self.confirm_delete_profile = true;
+                            }
+                        });
                     });
-                });
-            }
-        });
+                }
+            });
     }
 
     fn show_recording(&mut self, ui: &mut egui::Ui) {
+        let language = self.language;
         let Some(capture) = self.capture.as_ref() else {
             return;
         };
@@ -1222,13 +1459,13 @@ impl Cc2App {
         drop(stats);
         section_heading(
             ui,
-            "Идёт запись MQTT",
-            "Автозавершение ждёт полную выбранную сетку, остановку движения и свободное состояние принтера.",
+            Key::MqttRecording.text(language),
+            Key::RecordingHint.text(language),
         );
         ui.columns(4, |columns| {
             let expected = if self.target_grid == 4 { 16 } else { 121 };
             let remaining = if self.detected_points == expected {
-                "Завершение".into()
+                Key::Finishing.text(language).into()
             } else {
                 let seconds = self
                     .timing
@@ -1236,14 +1473,18 @@ impl Cc2App {
                 format!("≈ {}:{:02}", seconds / 60, seconds % 60)
             };
             for (index, title, value) in [
-                (0, "Время записи", format!("{elapsed} с")),
-                (1, "Сообщений", messages.to_string()),
+                (
+                    0,
+                    Key::RecordingTime.text(language),
+                    language.format(Key::ElapsedSeconds, &[Argument::Text(elapsed.to_string())]),
+                ),
+                (1, Key::Messages.text(language), messages.to_string()),
                 (
                     2,
-                    "Точек сетки",
+                    Key::GridPoints.text(language),
                     format!("{} / {expected}", self.detected_points),
                 ),
-                (3, "Осталось примерно", remaining),
+                (3, Key::EstimatedRemaining.text(language), remaining),
             ] {
                 card(&mut columns[index], |ui| {
                     ui.label(RichText::new(title).color(MUTED));
@@ -1256,17 +1497,21 @@ impl Cc2App {
             .average_seconds
             .saturating_add(self.capture_soak_seconds);
         let timing_note = if self.timing.samples == 0 {
-            format!(
-                "Начальный ориентир с учётом выдержки: {}:{:02}",
-                average / 60,
-                average % 60
+            language.format(
+                Key::InitialEstimate,
+                &[
+                    Argument::Text((average / 60).to_string()),
+                    Argument::Text(format!("{:02}", average % 60)),
+                ],
             )
         } else {
-            format!(
-                "Среднее время с учётом выдержки: {}:{:02} · завершённых замеров: {}",
-                average / 60,
-                average % 60,
-                self.timing.samples
+            language.format(
+                Key::AverageEstimate,
+                &[
+                    Argument::Text((average / 60).to_string()),
+                    Argument::Text(format!("{:02}", average % 60)),
+                    Argument::Text(self.timing.samples.to_string()),
+                ],
             )
         };
         ui.label(RichText::new(timing_note).color(MUTED));
@@ -1278,46 +1523,56 @@ impl Cc2App {
                 ui.label(RichText::new("●").color(if disconnected { ERROR } else { SUCCESS }));
                 ui.label(
                     RichText::new(if disconnected {
-                        "Связь оборвана"
+                        Key::Disconnected.text(language)
                     } else {
-                        "Приём данных активен"
+                        Key::ReceivingData.text(language)
                     })
                     .size(18.0)
                     .color(if disconnected { ERROR } else { SUCCESS }),
                 );
             });
             ui.label(
-                RichText::new(format!(
-                    "Состояние: {} · автозавершение: {}",
-                    machine_status
-                        .map(|status| status.to_string())
-                        .unwrap_or_else(|| "ожидание данных".into()),
-                    if self.auto_finish {
-                        "включено"
-                    } else {
-                        "выключено"
-                    }
+                RichText::new(language.format(
+                    Key::RecordingStatus,
+                    &[
+                        Argument::Key(
+                            machine_status.map_or(Key::WaitingForData, printer::state_key),
+                        ),
+                        Argument::Key(if self.auto_finish {
+                            Key::Enabled
+                        } else {
+                            Key::Disabled
+                        }),
+                    ],
                 ))
                 .color(MUTED),
             );
             if let Some(error) = error {
-                ui.label(RichText::new(error).color(ERROR));
+                ui.label(
+                    RichText::new(
+                        language.format(Key::RecordingStreamError, &[Argument::Text(error)]),
+                    )
+                    .color(ERROR),
+                );
             }
-            ui.checkbox(
-                &mut self.auto_finish,
-                "Завершить автоматически после стабильной полной сетки",
-            );
-            ui.label(RichText::new("Для ручного завершения дождитесь остановки движения. Отмена записи не останавливает калибровку и не выключает нагрев принтера.").color(WARNING));
+            ui.checkbox(&mut self.auto_finish, Key::AutoFinishStable.text(language));
+            ui.label(RichText::new(Key::ManualStopWarning.text(language)).color(WARNING));
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!self.busy, primary_button("Завершить и построить карту"))
+                    .add_enabled(
+                        !self.busy,
+                        primary_button(Key::FinishAndBuildMap.text(language)),
+                    )
                     .clicked()
                 {
                     self.stop_capture();
                 }
                 if ui
-                    .add_enabled(!self.busy, secondary_button("Отменить запись"))
+                    .add_enabled(
+                        !self.busy,
+                        secondary_button(Key::CancelRecording.text(language)),
+                    )
                     .clicked()
                 {
                     self.confirm_cancel_capture = true;
@@ -1327,57 +1582,68 @@ impl Cc2App {
     }
 
     fn show_dumps(&mut self, ui: &mut egui::Ui) {
+        let language = self.language;
         section_heading(
             ui,
-            "Библиотека дампов",
-            "Выберите запись или перетащите JSONL-файл в окно приложения.",
+            Key::DumpLibrary.text(language),
+            Key::DumpLibraryHint.text(language),
         );
         card(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         !self.busy && self.selected_dump.is_some(),
-                        primary_button("Построить карту"),
+                        primary_button(Key::BuildMap.text(language)),
                     )
                     .clicked()
                     && let Some(path) = self.selected_dump.clone()
                 {
                     self.analyze(path);
                 }
-                if ui.add(secondary_button("Выбрать файл")).clicked() {
+                if ui
+                    .add(secondary_button(Key::ChooseFile.text(language)))
+                    .clicked()
+                {
                     self.pick_dump(None);
                 }
-                if ui.add(secondary_button("Обновить список")).clicked() {
+                if ui
+                    .add(secondary_button(Key::RefreshList.text(language)))
+                    .clicked()
+                {
                     self.refresh_dumps();
                 }
             });
             ui.add_space(SPACE_S);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Сортировка:").color(MUTED));
+                ui.label(RichText::new(Key::Sort.text(language)).color(MUTED));
                 let previous = self.dump_sort;
                 ComboBox::from_id_salt("dump_sort")
                     .selected_text(match self.dump_sort {
-                        DumpSort::Newest => "Сначала новые",
-                        DumpSort::Oldest => "Сначала старые",
-                        DumpSort::NameAscending => "Имя: А–Я",
-                        DumpSort::NameDescending => "Имя: Я–А",
+                        DumpSort::Newest => Key::NewestFirst.text(language),
+                        DumpSort::Oldest => Key::OldestFirst.text(language),
+                        DumpSort::NameAscending => Key::NameAscending.text(language),
+                        DumpSort::NameDescending => Key::NameDescending.text(language),
                     })
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.dump_sort, DumpSort::Newest, "Сначала новые");
+                        ui.selectable_value(
+                            &mut self.dump_sort,
+                            DumpSort::Newest,
+                            Key::NewestFirst.text(language),
+                        );
                         ui.selectable_value(
                             &mut self.dump_sort,
                             DumpSort::Oldest,
-                            "Сначала старые",
+                            Key::OldestFirst.text(language),
                         );
                         ui.selectable_value(
                             &mut self.dump_sort,
                             DumpSort::NameAscending,
-                            "Имя: А–Я",
+                            Key::NameAscending.text(language),
                         );
                         ui.selectable_value(
                             &mut self.dump_sort,
                             DumpSort::NameDescending,
-                            "Имя: Я–А",
+                            Key::NameDescending.text(language),
                         );
                     });
                 if self.dump_sort != previous {
@@ -1395,16 +1661,11 @@ impl Cc2App {
                 if rows.is_empty() {
                     card(ui, |ui| {
                         ui.label(
-                            RichText::new("Локальных дампов пока нет")
+                            RichText::new(Key::NoLocalDumps.text(language))
                                 .strong()
                                 .color(TEXT),
                         );
-                        ui.label(
-                            RichText::new(
-                                "Создайте новый замер или выберите существующий JSONL-файл.",
-                            )
-                            .color(MUTED),
-                        );
+                        ui.label(RichText::new(Key::NoLocalDumpsHint.text(language)).color(MUTED));
                     });
                 }
                 for record in rows {
@@ -1428,19 +1689,21 @@ impl Cc2App {
                                 if ui
                                     .selectable_label(
                                         selected,
-                                        RichText::new(&record.name).strong().color(TEXT),
+                                        RichText::new(record.display_name(language))
+                                            .strong()
+                                            .color(TEXT),
                                     )
                                     .clicked()
                                 {
                                     self.selected_dump = Some(record.path.clone());
-                                    self.dump_rename = record.name.clone();
+                                    self.dump_rename.clear();
                                 }
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.label(
                                         RichText::new(if completed {
-                                            "Завершён"
+                                            Key::Completed.text(language)
                                         } else {
-                                            "Незавершён"
+                                            Key::Incomplete.text(language)
                                         })
                                         .color(if completed { SUCCESS } else { WARNING }),
                                     );
@@ -1460,7 +1723,7 @@ impl Cc2App {
                 .cloned();
             card(ui, |ui| {
                 ui.label(
-                    RichText::new("Выбранный файл")
+                    RichText::new(Key::SelectedFile.text(language))
                         .size(FONT_SECTION)
                         .strong()
                         .color(TEXT),
@@ -1470,39 +1733,49 @@ impl Cc2App {
                         .size(FONT_CAPTION)
                         .color(MUTED),
                 );
-                if managed.is_some() {
+                if let Some(record) = managed.as_ref() {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Название:");
+                        ui.label(Key::Name.text(language));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.dump_rename)
+                                .hint_text(record.display_name(language))
                                 .desired_width(280.0)
                                 .char_limit(80),
                         );
-                        if ui.add(secondary_button("Сохранить название")).clicked()
+                        if ui
+                            .add(secondary_button(Key::SaveName.text(language)))
+                            .clicked()
                         {
                             match rename_dump(&path, &self.dump_rename) {
                                 Ok(name) => {
                                     self.dump_rename = name;
                                     self.refresh_dumps();
-                                    self.status = "Название дампа сохранено.".into();
+                                    self.status = Key::DumpNameSaved.into();
                                     self.status_error = false;
                                 }
-                                Err(error) => self
-                                    .set_status(format!("Не удалось переименовать: {error}"), true),
+                                Err(error) => self.set_status(
+                                    Message::new(
+                                        Key::DumpRenameFailed,
+                                        vec![Argument::Error(error)],
+                                    ),
+                                    true,
+                                ),
                             }
                         }
                     });
                 }
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add(secondary_button("Использовать для сравнения"))
+                        .add(secondary_button(Key::UseForComparison.text(language)))
                         .clicked()
                     {
                         self.first_dump = Some(path.clone());
                         self.page = Page::Compare;
                     }
                     if let Some(parent) = path.parent()
-                        && ui.add(secondary_button("Открыть папку")).clicked()
+                        && ui
+                            .add(secondary_button(Key::OpenFolder.text(language)))
+                            .clicked()
                     {
                         self.open_path(parent);
                     }
@@ -1512,6 +1785,7 @@ impl Cc2App {
     }
 
     fn dump_selector(
+        language: Language,
         ui: &mut egui::Ui,
         id: &str,
         title: &str,
@@ -1524,14 +1798,18 @@ impl Cc2App {
             let current = selected
                 .as_ref()
                 .and_then(|path| dumps.iter().find(|record| &record.path == path))
-                .map(|record| record.name.clone())
-                .unwrap_or_else(|| "Не выбран".into());
+                .map(|record| record.display_name(language).to_owned())
+                .unwrap_or_else(|| Key::NoSelection.text(language).into());
             ComboBox::from_id_salt(id)
                 .selected_text(current)
                 .width(ui.available_width())
                 .show_ui(ui, |ui| {
                     for record in dumps {
-                        ui.selectable_value(selected, Some(record.path.clone()), &record.name);
+                        ui.selectable_value(
+                            selected,
+                            Some(record.path.clone()),
+                            record.display_name(language),
+                        );
                     }
                 });
             if let Some(path) = selected.as_ref() {
@@ -1545,38 +1823,47 @@ impl Cc2App {
     }
 
     fn show_compare(&mut self, ui: &mut egui::Ui) {
+        let language = self.language;
         section_heading(
             ui,
-            "Два замера",
-            "Разница рассчитывается как «второй замер − первый замер» для каждой общей точки сетки.",
+            Key::TwoMeasurements.text(language),
+            Key::ComparisonHint.text(language),
         );
         let dumps = self.dumps.clone();
         let mut pick_first = false;
         let mut pick_second = false;
         ui.columns(2, |columns| {
             Self::dump_selector(
+                language,
                 &mut columns[0],
                 "first_dump",
-                "Первый замер",
+                Key::FirstMeasurement.text(language),
                 &mut self.first_dump,
                 &dumps,
             );
             columns[0].add_space(SPACE_S);
             columns[0].horizontal(|ui| {
-                if ui.add(secondary_button("Выбрать JSONL")).clicked() {
+                if ui
+                    .add(secondary_button(Key::ChooseJsonl.text(language)))
+                    .clicked()
+                {
                     pick_first = true;
                 }
             });
             Self::dump_selector(
+                language,
                 &mut columns[1],
                 "second_dump",
-                "Второй замер",
+                Key::SecondMeasurement.text(language),
                 &mut self.second_dump,
                 &dumps,
             );
             columns[1].add_space(SPACE_S);
             columns[1].horizontal(|ui| {
-                if ui.add(secondary_button("Выбрать JSONL")).clicked() {
+                if ui
+                    .add(secondary_button(Key::ChooseJsonl.text(language)))
+                    .clicked()
+                {
                     pick_second = true;
                 }
             });
@@ -1594,32 +1881,37 @@ impl Cc2App {
                 && self.second_dump.is_some()
                 && self.first_dump != self.second_dump;
             if ui
-                .add_enabled(enabled, primary_button("Сравнить и показать карты"))
+                .add_enabled(enabled, primary_button(Key::CompareAndShow.text(language)))
                 .clicked()
             {
                 self.compare();
             }
-            if ui.add(secondary_button("Поменять местами")).clicked() {
+            if ui
+                .add(secondary_button(Key::SwapMeasurements.text(language)))
+                .clicked()
+            {
                 std::mem::swap(&mut self.first_dump, &mut self.second_dump);
             }
         });
         if self.first_dump.is_some() && self.first_dump == self.second_dump {
-            ui.label(RichText::new("Выберите два разных файла.").color(ERROR));
+            ui.label(RichText::new(Key::ChooseDifferentFiles.text(language)).color(ERROR));
         }
     }
 
     fn show_result(&mut self, ui: &mut egui::Ui) {
+        let language = self.language;
         let Some(mut result) = self.result.take() else {
             card(ui, |ui| {
                 ui.label(
-                    RichText::new("Результат ещё не выбран")
+                    RichText::new(Key::NoResult.text(language))
                         .strong()
                         .color(TEXT),
                 );
-                ui.label(
-                    RichText::new("Постройте карту из дампа или создайте сравнение.").color(MUTED),
-                );
-                if ui.add(primary_button("Перейти к дампам")).clicked() {
+                ui.label(RichText::new(Key::NoResultHint.text(language)).color(MUTED));
+                if ui
+                    .add(primary_button(Key::GoToDumps.text(language)))
+                    .clicked()
+                {
                     self.page = Page::Dumps;
                 }
             });
@@ -1631,17 +1923,26 @@ impl Cc2App {
         let kind = &mut result.kind;
         let comparison = matches!(kind, ResultKind::Comparison { .. });
         ui.horizontal(|ui| {
-            if ui.add(secondary_button("Открыть папку")).clicked() {
+            if ui
+                .add(secondary_button(Key::OpenFolder.text(language)))
+                .clicked()
+            {
                 self.open_path(&directory);
             }
-            if ui.add(secondary_button("HTML в браузере")).clicked() {
+            if ui
+                .add(secondary_button(Key::OpenHtml.text(language)))
+                .clicked()
+            {
                 self.open_path(directory.join(if comparison {
                     "comparison_3d.html"
                 } else {
                     "mesh_viewer.html"
                 }));
             }
-            if ui.add(secondary_button("Открыть CSV")).clicked() {
+            if ui
+                .add(secondary_button(Key::OpenCsv.text(language)))
+                .clicked()
+            {
                 self.open_path(directory.join(if comparison {
                     "delta_grid.csv"
                 } else {
@@ -1649,25 +1950,36 @@ impl Cc2App {
                 }));
             }
             if reused {
-                ui.label(RichText::new("Использован готовый результат").color(SUCCESS));
+                ui.label(RichText::new(Key::ReusedResult.text(language)).color(SUCCESS));
             }
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Режим:").color(MUTED));
+            ui.label(RichText::new(Key::Mode.text(language)).color(MUTED));
             if comparison {
-                ui.selectable_value(&mut self.relative, false, "Абсолютные Z");
-                ui.selectable_value(&mut self.relative, true, "Относительно среднего");
+                ui.selectable_value(&mut self.relative, false, Key::AbsoluteZ.text(language));
+                ui.selectable_value(&mut self.relative, true, Key::RelativeToMean.text(language));
             } else {
-                ui.selectable_value(&mut self.map_mode, MapMode::Absolute, "Абсолютные Z");
+                ui.selectable_value(
+                    &mut self.map_mode,
+                    MapMode::Absolute,
+                    Key::AbsoluteZ.text(language),
+                );
                 ui.selectable_value(
                     &mut self.map_mode,
                     MapMode::Relative,
-                    "Относительно среднего",
+                    Key::RelativeToMean.text(language),
                 );
-                ui.selectable_value(&mut self.map_mode, MapMode::Shape, "Форма без наклона");
+                ui.selectable_value(
+                    &mut self.map_mode,
+                    MapMode::Shape,
+                    Key::ShapeWithoutTilt.text(language),
+                );
             }
-            if ui.add(secondary_button("Сбросить камеру")).clicked() {
+            if ui
+                .add(secondary_button(Key::ResetCamera.text(language)))
+                .clicked()
+            {
                 self.camera.reset();
                 self.heatmap.reset();
             }
@@ -1680,17 +1992,18 @@ impl Cc2App {
                     ResultKind::Map { data, shape } => {
                         if let Some(name) = report["source"]["dump"]
                             .as_str()
-                            .and_then(|path| Self::dump_name(Path::new(path)))
+                            .and_then(|path| Self::dump_name(Path::new(path), language))
                         {
                             ui.label(RichText::new(name).size(FONT_CAPTION).color(MUTED));
                             ui.add_space(SPACE_S);
                         }
-                        Self::show_stats(ui, report);
+                        Self::show_stats(language, ui, report);
                         ui.add_space(10.0);
-                        Self::show_geometry(ui, report);
+                        Self::show_geometry(language, ui, report);
                         ui.add_space(10.0);
                         match self.map_mode {
                             MapMode::Absolute => mesh_view::show_pair(
+                                language,
                                 ui,
                                 data,
                                 &mut self.camera,
@@ -1698,6 +2011,7 @@ impl Cc2App {
                                 false,
                             ),
                             MapMode::Relative => mesh_view::show_pair(
+                                language,
                                 ui,
                                 data,
                                 &mut self.camera,
@@ -1705,6 +2019,7 @@ impl Cc2App {
                                 true,
                             ),
                             MapMode::Shape => mesh_view::show_pair(
+                                language,
                                 ui,
                                 shape,
                                 &mut self.camera,
@@ -1718,20 +2033,28 @@ impl Cc2App {
                         second,
                         delta,
                     } => {
-                        let first_name = Self::comparison_dump_name(report, "first_dump");
-                        let second_name = Self::comparison_dump_name(report, "second_dump");
-                        Self::show_comparison_stats(ui, first, second, &first_name, &second_name);
+                        let first_name = Self::comparison_dump_name(language, report, "first_dump");
+                        let second_name =
+                            Self::comparison_dump_name(language, report, "second_dump");
+                        Self::show_comparison_stats(
+                            language,
+                            ui,
+                            first,
+                            second,
+                            &first_name,
+                            &second_name,
+                        );
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             ui.selectable_value(
                                 &mut self.comparison_tab,
                                 ComparisonTab::Separate,
-                                "По отдельности",
+                                Key::Separate.text(language),
                             );
                             ui.selectable_value(
                                 &mut self.comparison_tab,
                                 ComparisonTab::Delta,
-                                "Разница",
+                                Key::Difference.text(language),
                             );
                         });
                         ui.add_space(10.0);
@@ -1740,7 +2063,7 @@ impl Cc2App {
                                 ui.columns(2, |columns| {
                                     card(&mut columns[0], |ui| {
                                         ui.label(
-                                            RichText::new("Первый замер")
+                                            RichText::new(Key::FirstMeasurement.text(language))
                                                 .size(18.0)
                                                 .strong()
                                                 .color(TEXT),
@@ -1749,6 +2072,7 @@ impl Cc2App {
                                             RichText::new(&first_name).size(11.0).color(MUTED),
                                         );
                                         mesh_view::show_pair(
+                                            language,
                                             ui,
                                             first,
                                             &mut self.camera,
@@ -1758,7 +2082,7 @@ impl Cc2App {
                                     });
                                     card(&mut columns[1], |ui| {
                                         ui.label(
-                                            RichText::new("Второй замер")
+                                            RichText::new(Key::SecondMeasurement.text(language))
                                                 .size(18.0)
                                                 .strong()
                                                 .color(TEXT),
@@ -1767,6 +2091,7 @@ impl Cc2App {
                                             RichText::new(&second_name).size(11.0).color(MUTED),
                                         );
                                         mesh_view::show_pair(
+                                            language,
                                             ui,
                                             second,
                                             &mut self.camera,
@@ -1778,12 +2103,13 @@ impl Cc2App {
                             }
                             ComparisonTab::Delta => {
                                 ui.label(
-                                    RichText::new("Разница высот: второй − первый")
+                                    RichText::new(Key::DifferenceDefinition.text(language))
                                         .size(17.0)
                                         .strong()
                                         .color(TEXT),
                                 );
                                 mesh_view::show_pair(
+                                    language,
                                     ui,
                                     delta,
                                     &mut self.camera,
@@ -1804,32 +2130,37 @@ impl Cc2App {
         self.result = Some(result);
     }
 
-    fn show_geometry(ui: &mut egui::Ui, report: &Value) {
+    fn show_geometry(language: Language, ui: &mut egui::Ui, report: &Value) {
         let geometry = &report["geometry"];
         let number = |field: &str| geometry[field].as_f64().unwrap_or(0.0);
         let shape_name = match geometry["shape_class"].as_str().unwrap_or("shape") {
-            "flat" => "плоская",
-            "dome" => "купол",
-            "bowl" => "чаша",
-            "saddle" => "седло",
-            _ => "сложная форма",
+            "flat" => Key::FlatShape.text(language),
+            "dome" => Key::DomeShape.text(language),
+            "bowl" => Key::BowlShape.text(language),
+            "saddle" => Key::SaddleShape.text(language),
+            _ => Key::ComplexShape.text(language),
         };
         card(ui, |ui| {
             ui.label(
-                RichText::new("Плоскость и форма пластины")
+                RichText::new(Key::BedGeometry.text(language))
                     .size(18.0)
                     .strong()
                     .color(TEXT),
             );
-            ui.label(RichText::new(format!(
-                "Наклон X: {:+.4} мм / 240 мм · Y: {:+.4} мм / 240 мм\nФорма: {} · разница высот {:.4} мм · RMS {:.4} мм",
-                number("tilt_x_mm"),
-                number("tilt_y_mm"),
-                shape_name,
-                number("shape_peak_to_valley_mm"),
-                number("shape_rms_mm")
-            )).color(TEXT));
-            ui.label(RichText::new("«Форма без наклона» показывает остаток после вычитания наклонной плоскости; исходные значения Z сохранены.").color(MUTED));
+            ui.label(
+                RichText::new(language.format(
+                    Key::GeometrySummary,
+                    &[
+                        Argument::Text(format!("{:+.4}", number("tilt_x_mm"))),
+                        Argument::Text(format!("{:+.4}", number("tilt_y_mm"))),
+                        Argument::Text(shape_name.to_string()),
+                        Argument::Text(format!("{:.4}", number("shape_peak_to_valley_mm"))),
+                        Argument::Text(format!("{:.4}", number("shape_rms_mm"))),
+                    ],
+                ))
+                .color(TEXT),
+            );
+            ui.label(RichText::new(Key::ShapeModeHint.text(language)).color(MUTED));
         });
         let anomalies = geometry["anomalies"].as_array();
         if let Some(anomalies) = anomalies.filter(|items| !items.is_empty()) {
@@ -1840,32 +2171,54 @@ impl Cc2App {
                 .corner_radius(10.0)
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
-                    ui.label(RichText::new("Обнаружены подозрительные точки").strong().color(WARNING));
+                    ui.label(
+                        RichText::new(Key::SuspectPoints.text(language))
+                            .strong()
+                            .color(WARNING),
+                    );
                     for anomaly in anomalies {
-                        ui.label(RichText::new(format!(
-                            "X {} · Y {} — отклонение от соседей {:+.3} мм",
-                            anomaly["x"].as_i64().unwrap_or_default(),
-                            anomaly["y"].as_i64().unwrap_or_default(),
-                            anomaly["deviation_mm"].as_f64().unwrap_or_default()
-                        )).color(TEXT));
+                        ui.label(
+                            RichText::new(language.format(
+                                Key::SuspectPoint,
+                                &[
+                                    Argument::Text(
+                                        anomaly["x"].as_i64().unwrap_or_default().to_string(),
+                                    ),
+                                    Argument::Text(
+                                        anomaly["y"].as_i64().unwrap_or_default().to_string(),
+                                    ),
+                                    Argument::Text(format!(
+                                        "{:+.3}",
+                                        anomaly["deviation_mm"].as_f64().unwrap_or_default()
+                                    )),
+                                ],
+                            ))
+                            .color(TEXT),
+                        );
                     }
-                    ui.label(RichText::new("Точки не исправлены и не удалены. Проверьте стол и повторите замер; рекомендации по винтам пока не считаются надёжными.").color(WARNING));
+                    ui.label(
+                        RichText::new(Key::SuspectPointsWarning.text(language)).color(WARNING),
+                    );
                 });
         }
         ui.add_space(8.0);
         card(ui, |ui| {
             ui.label(
-                RichText::new("Оценочная регулировка винтов")
+                RichText::new(Key::ScrewAdjustments.text(language))
                     .size(18.0)
                     .strong()
                     .color(TEXT),
             );
-            ui.label(RichText::new("Передний левый винт (FL) — неподвижный опорный. Направление указано при взгляде снизу на головку винта. Шаг M4: 0,7 мм/оборот. Делайте небольшие коррекции и повторяйте замер.").color(WARNING));
+            ui.label(RichText::new(Key::ScrewAdjustmentsHint.text(language)).color(WARNING));
             egui::Grid::new("screw_recommendations")
                 .striped(true)
                 .show(ui, |ui| {
-                    for title in ["Винт", "Коррекция", "Обороты", "Действие"]
-                    {
+                    for title in [
+                        Key::Screw.text(language),
+                        Key::Correction.text(language),
+                        Key::Turns.text(language),
+                        Key::Action.text(language),
+                    ] {
                         ui.label(RichText::new(title).strong().color(MUTED));
                     }
                     ui.end_row();
@@ -1876,12 +2229,21 @@ impl Cc2App {
                         ui.label(format!(
                             "{} · {}",
                             screw["id"].as_str().unwrap_or(""),
-                            screw["name"].as_str().unwrap_or("—")
+                            cc2_bed_mesh::geometry::screw_name_key(
+                                screw["id"].as_str().unwrap_or_default()
+                            )
+                            .map_or_else(
+                                || screw["name"].as_str().unwrap_or("—"),
+                                |key| key.text(language)
+                            )
                         ));
                         ui.label(if reference {
-                            "Опорный".into()
+                            Key::ReferenceScrew.text(language).into()
                         } else {
-                            format!("{correction:+.3} мм")
+                            language.format(
+                                Key::CorrectionMm,
+                                &[Argument::Text(format!("{:+.3}", correction))],
+                            )
                         });
                         ui.label(if reference {
                             "—".into()
@@ -1889,32 +2251,27 @@ impl Cc2App {
                             format!("{turns:+.2} ({:+.0}°)", turns * 360.0)
                         });
                         ui.label(if reference || correction.abs() < 0.005 {
-                            "Не регулировать"
+                            Key::NoAdjustment.text(language)
                         } else if correction > 0.0 {
-                            "↺ Поднять · против часовой снизу"
+                            Key::RaiseCorner.text(language)
                         } else {
-                            "↻ Опустить · по часовой снизу"
+                            Key::LowerCorner.text(language)
                         });
                         ui.end_row();
                     }
                 });
             if geometry["screw_recommendations_reliable"].as_bool() == Some(false) {
-                ui.label(
-                    RichText::new(
-                        "Сначала устраните причину аномальных точек и выполните новый замер.",
-                    )
-                    .color(ERROR),
-                );
+                ui.label(RichText::new(Key::ScrewAnomalyHint.text(language)).color(ERROR));
             }
         });
     }
 
-    fn dump_name(path: &Path) -> Option<String> {
+    fn dump_name(path: &Path, language: Language) -> Option<String> {
         let directory = path.parent()?;
         let display_name = std::fs::read_to_string(directory.join("operation.json"))
             .ok()
             .and_then(|content| serde_json::from_str::<Value>(&content).ok())
-            .and_then(|operation| operation["display_name"].as_str().map(str::to_owned));
+            .and_then(|operation| cc2_bed_mesh::capture::dump_display_name(&operation, language));
         display_name.or_else(|| {
             directory
                 .file_name()
@@ -1922,14 +2279,15 @@ impl Cc2App {
         })
     }
 
-    fn comparison_dump_name(report: &Value, field: &str) -> String {
+    fn comparison_dump_name(language: Language, report: &Value, field: &str) -> String {
         report["source"][field]
             .as_str()
-            .and_then(|path| Self::dump_name(Path::new(path)))
-            .unwrap_or_else(|| "Название дампа недоступно".into())
+            .and_then(|path| Self::dump_name(Path::new(path), language))
+            .unwrap_or_else(|| Key::DumpNameUnavailable.text(language).into())
     }
 
     fn comparison_stat_card(
+        language: Language,
         ui: &mut egui::Ui,
         title: &str,
         dump_name: &str,
@@ -1941,9 +2299,13 @@ impl Cc2App {
                 ui.label(RichText::new(dump_name).size(11.0).color(MUTED));
             }
             ui.label(
-                RichText::new(format!(
-                    "Минимум: {:.4} мм\nМаксимум: {:.4} мм\nРазница высот: {:.4} мм",
-                    stats.min, stats.max, stats.peak_to_valley
+                RichText::new(language.format(
+                    Key::ComparisonStats,
+                    &[
+                        Argument::Text(format!("{:.4}", stats.min)),
+                        Argument::Text(format!("{:.4}", stats.max)),
+                        Argument::Text(format!("{:.4}", stats.peak_to_valley)),
+                    ],
                 ))
                 .size(14.0)
                 .color(TEXT),
@@ -1952,6 +2314,7 @@ impl Cc2App {
     }
 
     fn show_comparison_stats(
+        language: Language,
         ui: &mut egui::Ui,
         first: &MeshData,
         second: &MeshData,
@@ -1960,49 +2323,57 @@ impl Cc2App {
     ) {
         ui.columns(2, |columns| {
             Self::comparison_stat_card(
+                language,
                 &mut columns[0],
-                "Первый замер",
+                Key::FirstMeasurement.text(language),
                 first_name,
                 first.stats(false),
             );
             Self::comparison_stat_card(
+                language,
                 &mut columns[1],
-                "Второй замер",
+                Key::SecondMeasurement.text(language),
                 second_name,
                 second.stats(false),
             );
         });
     }
 
-    fn show_stats(ui: &mut egui::Ui, report: &Value) {
+    fn show_stats(language: Language, ui: &mut egui::Ui, report: &Value) {
         let summary = &report["summary"];
         let values = [
             (
-                "Точек",
+                Key::Points.text(language),
                 summary["point_count"]
                     .as_u64()
                     .map(|value| value.to_string())
                     .unwrap_or_else(|| "121".into()),
             ),
             (
-                "Минимум",
+                Key::Minimum.text(language),
                 summary["z_min_mm"]
                     .as_f64()
-                    .map(|value| format!("{value:.4} мм"))
+                    .map(|value| {
+                        language.format(Key::ValueMm, &[Argument::Text(format!("{:.4}", value))])
+                    })
                     .unwrap_or_else(|| "—".into()),
             ),
             (
-                "Максимум",
+                Key::Maximum.text(language),
                 summary["z_max_mm"]
                     .as_f64()
-                    .map(|value| format!("{value:.4} мм"))
+                    .map(|value| {
+                        language.format(Key::ValueMm, &[Argument::Text(format!("{:.4}", value))])
+                    })
                     .unwrap_or_else(|| "—".into()),
             ),
             (
-                "Разница высот",
+                Key::PeakToValley.text(language),
                 summary["peak_to_valley_mm"]
                     .as_f64()
-                    .map(|value| format!("{value:.4} мм"))
+                    .map(|value| {
+                        language.format(Key::ValueMm, &[Argument::Text(format!("{:.4}", value))])
+                    })
                     .unwrap_or_else(|| "—".into()),
             ),
         ];
@@ -2017,16 +2388,23 @@ impl Cc2App {
     }
 
     fn show_logs(&mut self, ui: &mut egui::Ui) {
+        let language = self.language;
         section_heading(
             ui,
-            "Журнал операций",
-            "Технические события приложения. Пароли в журнал не записываются.",
+            Key::ActivityLog.text(language),
+            Key::LogsHint.text(language),
         );
         ui.horizontal(|ui| {
-            if ui.add(secondary_button("Обновить")).clicked() {
-                self.status = "Журнал обновлён.".into();
+            if ui
+                .add(secondary_button(Key::Refresh.text(language)))
+                .clicked()
+            {
+                self.status = Key::LogsRefreshed.into();
             }
-            if ui.add(secondary_button("Открыть папку журнала")).clicked() {
+            if ui
+                .add(secondary_button(Key::OpenLogFolder.text(language)))
+                .clicked()
+            {
                 self.open_path(self.root.join("logs"));
             }
         });
@@ -2037,7 +2415,7 @@ impl Cc2App {
                 .show(ui, |ui| {
                     let logs = core::recent_logs(&self.root, 300);
                     if logs.is_empty() {
-                        ui.label(RichText::new("Записей пока нет").color(MUTED));
+                        ui.label(RichText::new(Key::NoLogEntries.text(language)).color(MUTED));
                     } else {
                         ui.label(
                             RichText::new(logs.join("\n"))
@@ -2051,97 +2429,156 @@ impl Cc2App {
     }
 
     fn show_help(&mut self, ui: &mut egui::Ui) {
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            section_heading(ui, "Как пользоваться приложением", "Все основные действия выполняются внутри окна; командная строка не нужна.");
-            card(ui, |ui| {
-                ui.label(RichText::new("Новый замер").size(18.0).strong().color(TEXT));
-                ui.label(RichText::new("1. Найдите принтер в сети или введите IP и пароль вручную. При необходимости сохраните профиль.\n2. Подключитесь к принтеру и проверьте его состояние и температуры.\n3. Выберите сетку 11 × 11 или быстрый замер 4 × 4, температуру стола 0–120 °C и выдержку 0–60 минут. При 0 °C предварительный нагрев отключён.\n4. В автоматическом режиме подтвердите запуск: приложение начнёт запись, нагреет стол до выбранной температуры, выдержит заданное время и запустит автовыравнивание. Перед этим уберите со стола модели и посторонние предметы.\n5. При включённом автозавершении запись остановится после получения полной сетки, прекращения движения и возврата принтера в свободное состояние. Можно завершить вручную.\n\nРежим «Только запись вручную» сохраняет прежний сценарий: начните запись в приложении, а автовыравнивание запустите с экрана принтера.\n\nСетка 11 × 11 обновляет штатную карту default. Быстрый замер 4 × 4 не выполняет SAVE_CONFIG и не заменяет сохранённую штатную карту. Отмена записи не останавливает физическую калибровку и не выключает нагрев.").color(TEXT));
+        let language = self.language;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                section_heading(
+                    ui,
+                    Key::HowToUse.text(language),
+                    Key::HowToUseHint.text(language),
+                );
+                card(ui, |ui| {
+                    ui.label(
+                        RichText::new(Key::NewMeasurement.text(language))
+                            .size(18.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(RichText::new(Key::CaptureHelp.text(language)).color(TEXT));
+                });
+                ui.add_space(12.0);
+                card(ui, |ui| {
+                    ui.label(
+                        RichText::new(Key::ViewMap.text(language))
+                            .size(18.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(RichText::new(Key::ViewMapHelp.text(language)).color(TEXT));
+                });
+                ui.add_space(12.0);
+                card(ui, |ui| {
+                    ui.label(
+                        RichText::new(Key::DataAndDiagnostics.text(language))
+                            .size(18.0)
+                            .strong()
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        RichText::new(language.format(
+                            Key::DataHelp,
+                            &[
+                                Argument::Text(self.root.display().to_string()),
+                                Argument::Text(self.dumps.len().to_string()),
+                            ],
+                        ))
+                        .color(TEXT),
+                    );
+                });
             });
-            ui.add_space(12.0);
-            card(ui, |ui| {
-                ui.label(RichText::new("Просмотр карты").size(18.0).strong().color(TEXT));
-                ui.label(RichText::new("Перетаскивайте 3D-поверхность мышью для вращения, используйте колесо для масштабирования. Наведите указатель на точку, чтобы увидеть X, Y и Z. Тепловая карта содержит значения в каждой ячейке.\n\nАбсолютный режим показывает исходные координаты Z. Относительный режим вычитает среднее значение замера: средний уровень стола становится нулём. Это не аппаратный Z=0. Режим «Форма без наклона» вычитает наклонную плоскость и показывает форму пластины.\n\nРекомендации по четырём винтам оценочные: FL является опорным, направление указано при взгляде снизу. Подозрительные точки только отмечаются и никогда не исправляются автоматически. При аномалиях повторите замер до регулировки.").color(TEXT));
-            });
-            ui.add_space(12.0);
-            card(ui, |ui| {
-                ui.label(RichText::new("Данные и диагностика").size(18.0).strong().color(TEXT));
-                ui.label(RichText::new(format!("Папка приложения: {}\nДампов в библиотеке: {}\n\nHTML-версии карт продолжают сохраняться. Для их открытия в браузере требуется доступ к CDN Plotly; встроенному просмотрщику интернет не нужен.", self.root.display(), self.dumps.len())).color(TEXT));
-            });
-        });
     }
 
     fn show_confirmations(&mut self, ctx: &egui::Context) {
+        let language = self.language;
         if self.confirm_cancel_capture {
-            egui::Window::new("Отменить запись?")
+            egui::Window::new(Key::ConfirmCancelRecording.text(language))
+                .id(egui::Id::new("cancel_recording"))
                 .collapsible(false)
                 .resizable(false)
                 .default_width(440.0)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.add_space(SPACE_S);
-                    ui.label("Дамп будет сохранён со статусом «незавершённый».");
+                    ui.label(Key::IncompleteDumpHint.text(language));
                     ui.label(
-                        RichText::new(
-                            "Физическая калибровка и нагрев принтера при этом не останавливаются.",
-                        )
-                        .color(WARNING),
+                        RichText::new(Key::CancelLevelingWarning.text(language)).color(WARNING),
                     );
                     ui.add_space(SPACE_L);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add(danger_button("Отменить запись")).clicked() {
+                        if ui
+                            .add(danger_button(Key::CancelRecording.text(language)))
+                            .clicked()
+                        {
                             self.confirm_cancel_capture = false;
                             self.cancel_capture();
                         }
-                        if ui.add(secondary_button("Продолжить запись")).clicked() {
+                        if ui
+                            .add(secondary_button(Key::ContinueRecording.text(language)))
+                            .clicked()
+                        {
                             self.confirm_cancel_capture = false;
                         }
                     });
                 });
         }
         if self.confirm_auto_leveling {
-            egui::Window::new("Запустить автовыравнивание?")
+            egui::Window::new(Key::ConfirmStartLeveling.text(language))
+                .id(egui::Id::new("start_leveling"))
                 .collapsible(false)
                 .resizable(false)
                 .default_width(480.0)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.add_space(SPACE_S);
-                    ui.label(format!("Будет запущен замер по сетке {} × {}.", self.grid_size, self.grid_size));
+                    ui.label(language.format(
+                        Key::ConfirmGrid,
+                        &[
+                            Argument::Text(self.grid_size.to_string()),
+                            Argument::Text(self.grid_size.to_string()),
+                        ],
+                    ));
                     if self.bed_temperature == 0 {
-                        ui.label(format!("Нагрев отключён. Выдержка перед измерением: {} мин.", self.soak_minutes));
+                        ui.label(language.format(
+                            Key::ConfirmSoakWithoutHeat,
+                            &[Argument::Text(self.soak_minutes.to_string())],
+                        ));
                     } else {
-                        ui.label(format!("Стол нагреется до {} °C, затем будет выдержка {} мин до начала измерения.", self.bed_temperature, self.soak_minutes));
+                        ui.label(language.format(
+                            Key::ConfirmHeatAndSoak,
+                            &[
+                                Argument::Text(self.bed_temperature.to_string()),
+                                Argument::Text(self.soak_minutes.to_string()),
+                            ],
+                        ));
                     }
-                    ui.label("Стол и печатающая головка начнут двигаться. Уберите модели и посторонние предметы.");
+                    ui.label(Key::ConfirmMotion.text(language));
                     if self.grid_size == 11 {
-                        ui.label("Штатная сохранённая карта default будет обновлена, как при запуске с экрана.");
+                        ui.label(Key::ConfirmDefaultMesh.text(language));
                     } else {
-                        ui.label("Быстрый замер не выполняет SAVE_CONFIG и не заменяет сохранённую штатную карту.");
+                        ui.label(Key::ConfirmDiagnosticGrid.text(language));
                     }
                     ui.add_space(SPACE_L);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add(primary_button("Подтверждаю запуск")).clicked() {
+                        if ui
+                            .add(primary_button(Key::ConfirmStart.text(language)))
+                            .clicked()
+                        {
                             self.confirm_auto_leveling = false;
                             self.start_auto_leveling();
                         }
-                        if ui.add(secondary_button("Отмена")).clicked() {
+                        if ui
+                            .add(secondary_button(Key::Cancel.text(language)))
+                            .clicked()
+                        {
                             self.confirm_auto_leveling = false;
                         }
                     });
                 });
         }
         if self.confirm_delete_profile {
-            egui::Window::new("Удалить профиль принтера?")
+            egui::Window::new(Key::ConfirmDeleteProfile.text(language))
+                .id(egui::Id::new("delete_profile"))
                 .collapsible(false)
                 .resizable(false)
                 .default_width(440.0)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
                 .show(ctx, |ui| {
                     ui.add_space(SPACE_S);
-                    ui.label("IP, название и сохранённый пароль будут удалены.");
+                    ui.label(Key::DeleteProfileHint.text(language));
                     ui.add_space(SPACE_L);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add(danger_button("Удалить")).clicked() {
+                        if ui.add(danger_button(Key::Delete.text(language))).clicked() {
                             self.confirm_delete_profile = false;
                             let host = self.host.clone();
                             match profiles::delete(&self.root, &host) {
@@ -2152,20 +2589,29 @@ impl Cc2App {
                                         self.password.clear();
                                         self.profile_name.clear();
                                         self.connected = false;
-                                        self.set_status("Профиль удалён.".into(), false);
+                                        self.set_status(Key::ProfileDeleted.into(), false);
                                     }
                                     Err(error) => self.set_status(
-                                        format!("Профиль удалён, но список не обновлён: {error}"),
+                                        Message::new(
+                                            Key::ProfileDeleteReloadFailed,
+                                            vec![Argument::Error(error)],
+                                        ),
                                         true,
                                     ),
                                 },
                                 Err(error) => self.set_status(
-                                    format!("Не удалось удалить профиль: {error}"),
+                                    Message::new(
+                                        Key::ProfileDeleteFailed,
+                                        vec![Argument::Error(error)],
+                                    ),
                                     true,
                                 ),
                             }
                         }
-                        if ui.add(secondary_button("Отмена")).clicked() {
+                        if ui
+                            .add(secondary_button(Key::Cancel.text(language)))
+                            .clicked()
+                        {
                             self.confirm_delete_profile = false;
                         }
                     });

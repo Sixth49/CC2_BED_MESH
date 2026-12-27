@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, bail};
+use crate::i18n::{Argument, Key, Language, LocalizedContext, Message};
+use anyhow::{Result, bail};
 use chrono::{DateTime, Local};
 use rumqttc::{Client, ConnectReturnCode, Event, MqttOptions, Packet, QoS};
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use std::time::{Duration, Instant};
 const DEFAULT_4X4_SECONDS: u64 = 310;
 const DEFAULT_11X11_SECONDS: u64 = 840;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CaptureMode {
     Automatic {
@@ -28,19 +29,36 @@ pub enum CaptureMode {
 }
 
 impl CaptureMode {
-    fn display_name(self, created_at: &DateTime<Local>) -> String {
+    fn display_name<Tz: chrono::TimeZone>(
+        self,
+        created_at: &DateTime<Tz>,
+        language: Language,
+    ) -> String
+    where
+        Tz::Offset: std::fmt::Display,
+    {
         let timestamp = created_at.format("%d.%m.%Y %H-%M");
         match self {
             Self::Automatic {
                 grid,
                 soak_minutes,
                 bed_temperature,
-            } => format!(
-                "{timestamp} · {bed_temperature} °C · выдержка {soak_minutes} мин · сетка {grid} × {grid}"
+            } => language.format(
+                Key::AutomaticDumpName,
+                &[
+                    Argument::Text(timestamp.to_string()),
+                    Argument::Text(bed_temperature.to_string()),
+                    Argument::Text(soak_minutes.to_string()),
+                    Argument::Text(grid.to_string()),
+                ],
             ),
-            Self::Manual { grid } => {
-                format!("{timestamp} · ручной замер · сетка {grid} × {grid}")
-            }
+            Self::Manual { grid } => language.format(
+                Key::ManualDumpName,
+                &[
+                    Argument::Text(timestamp.to_string()),
+                    Argument::Text(grid.to_string()),
+                ],
+            ),
         }
     }
 }
@@ -92,7 +110,12 @@ pub fn load_timing(root: &Path, grid: u8) -> Result<TimingEstimate> {
         return Ok(default_timing(grid));
     }
     let history: TimingHistory = serde_json::from_str(&std::fs::read_to_string(&path)?)
-        .with_context(|| format!("Не удалось прочитать {}", path.display()))?;
+        .with_localized_context(|| {
+            Message::new(
+                Key::ReadFileFailed,
+                vec![Argument::Text(path.display().to_string())],
+            )
+        })?;
     let Some(aggregate) = history.grids.get(&grid).copied() else {
         return Ok(default_timing(grid));
     };
@@ -107,12 +130,17 @@ pub fn load_timing(root: &Path, grid: u8) -> Result<TimingEstimate> {
 
 pub fn record_completed_timing(root: &Path, grid: u8, seconds: u64) -> Result<TimingEstimate> {
     if seconds == 0 {
-        bail!("Длительность замера должна быть больше нуля.");
+        bail!(Message::from(Key::PositiveDurationRequired));
     }
     let path = timings_path(root);
     let mut history = if path.exists() {
         serde_json::from_str::<TimingHistory>(&std::fs::read_to_string(&path)?)
-            .with_context(|| format!("Не удалось прочитать {}", path.display()))?
+            .with_localized_context(|| {
+                Message::new(
+                    Key::ReadFileFailed,
+                    vec![Argument::Text(path.display().to_string())],
+                )
+            })?
     } else {
         TimingHistory::default()
     };
@@ -120,11 +148,11 @@ pub fn record_completed_timing(root: &Path, grid: u8, seconds: u64) -> Result<Ti
     aggregate.total_seconds = aggregate
         .total_seconds
         .checked_add(seconds)
-        .context("Переполнение суммарной длительности замеров")?;
+        .localized_context(Message::from(Key::TimingDurationOverflow))?;
     aggregate.samples = aggregate
         .samples
         .checked_add(1)
-        .context("Переполнение количества замеров")?;
+        .localized_context(Message::from(Key::TimingCountOverflow))?;
     let estimate = TimingEstimate {
         average_seconds: aggregate.total_seconds / aggregate.samples,
         samples: aggregate.samples,
@@ -234,7 +262,7 @@ pub fn recover_unfinished(dumps: &Path) -> Result<usize> {
             write_status(
                 &directory,
                 "incomplete",
-                json!({"recovered_after_restart":true,"message":"Обнаружена незавершённая операция записи дампа"}),
+                json!({"recovered_after_restart":true,"message":Key::RecoveredDump.text(Language::Ru)}),
             )?;
             recovered += 1;
         }
@@ -244,10 +272,10 @@ pub fn recover_unfinished(dumps: &Path) -> Result<usize> {
 
 pub fn check_connection(host: &str, password: &str) -> Result<()> {
     if host.trim().is_empty() {
-        bail!("Укажите IP-адрес принтера.");
+        bail!(Message::from(Key::PrinterHostRequired));
     }
     if password.is_empty() {
-        bail!("Укажите пароль для подключения.");
+        bail!(Message::from(Key::PrinterPasswordRequired));
     }
     let options = mqtt_options(format!("0cli{:06x}", rand_id()), host, password);
     let (client, mut connection) = Client::new(options, 32);
@@ -263,7 +291,7 @@ pub fn check_connection(host: &str, password: &str) -> Result<()> {
     loop {
         if Instant::now() > deadline {
             let _ = client.disconnect();
-            bail!("Принтер не ответил. Проверьте IP-адрес и сеть.");
+            bail!(Message::from(Key::CheckPrinterNetwork));
         }
         match receiver.recv_timeout(Duration::from_millis(200)) {
             Ok(Ok(Event::Incoming(Packet::ConnAck(ack)))) => match ack.code {
@@ -273,17 +301,26 @@ pub fn check_connection(host: &str, password: &str) -> Result<()> {
                 }
                 ConnectReturnCode::BadUserNamePassword | ConnectReturnCode::NotAuthorized => {
                     let _ = client.disconnect();
-                    bail!("Принтер отклонил авторизацию. Проверьте пароль.");
+                    bail!(Message::from(Key::PrinterAuthRejected));
                 }
                 code => {
                     let _ = client.disconnect();
-                    bail!("Принтер отклонил подключение: {code:?}");
+                    bail!(Message::new(
+                        Key::CaptureConnectionRejected,
+                        vec![Argument::Text(format!("{:?}", code))]
+                    ));
                 }
             },
-            Ok(Err(error)) => bail!("Не удалось подключиться: {error}"),
+            Ok(Err(error)) => bail!(Message::new(
+                Key::CaptureConnectFailed,
+                vec![Argument::Error(error.into())]
+            )),
             Ok(_) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(error) => bail!("Ошибка подключения: {error}"),
+            Err(error) => bail!(Message::new(
+                Key::CaptureConnectionError,
+                vec![Argument::Error(error.into())]
+            )),
         }
     }
 }
@@ -306,7 +343,7 @@ fn rand_id() -> u32 {
 impl Capture {
     pub fn start(dumps: &Path, host: &str, password: &str, mode: CaptureMode) -> Result<Self> {
         if host.trim().is_empty() || password.is_empty() {
-            bail!("Укажите IP-адрес и пароль принтера.");
+            bail!(Message::from(Key::PrinterCredentialsRequired));
         }
         std::fs::create_dir_all(dumps)?;
         let directory = dumps.join(format!("dump_{}", stamp()));
@@ -320,7 +357,7 @@ impl Capture {
                 "created_at": created_at.to_rfc3339(),
                 "printer_host": host,
                 "dump_file": "config_dump.jsonl",
-                "display_name": mode.display_name(&created_at),
+                "display_name": mode.display_name(&created_at, Language::Ru),
                 "measurement": mode,
             }),
         )?;
@@ -331,7 +368,7 @@ impl Capture {
             .lock()
             .expect("capture mutex poisoned")
             .subscribe("#", QoS::AtMostOnce)
-            .context("Не удалось подписаться на MQTT")?;
+            .localized_context(Message::from(Key::MqttSubscribeFailed))?;
         let stats = Arc::new(Mutex::new(CaptureStats {
             started: Some(Instant::now()),
             ..Default::default()
@@ -436,7 +473,7 @@ impl Capture {
         if let Some(worker) = self.worker.take() {
             worker
                 .join()
-                .map_err(|_| anyhow::anyhow!("MQTT-поток завершился с ошибкой"))?;
+                .map_err(|_| anyhow::anyhow!(Message::from(Key::MqttWorkerFailed)))?;
         }
         Ok(())
     }
@@ -469,7 +506,7 @@ impl Capture {
         write_status(
             &self.directory,
             "incomplete",
-            json!({"message":"Запись остановлена пользователем"}),
+            json!({"message":Key::DumpStoppedByUser.text(Language::Ru)}),
         )?;
         Ok(self.directory.clone())
     }
@@ -481,6 +518,31 @@ pub struct DumpRecord {
     pub name: String,
     pub status: String,
     pub created_at: String,
+    english_name: Option<String>,
+}
+
+/// Recognize names created by older releases using the existing measurement metadata.
+fn generated_dump_name(operation: &Value) -> Option<(CaptureMode, DateTime<chrono::FixedOffset>)> {
+    let mode = CaptureMode::deserialize(&operation["measurement"]).ok()?;
+    let timestamp = DateTime::parse_from_rfc3339(operation["created_at"].as_str()?).ok()?;
+    let name = operation["display_name"].as_str()?;
+    (name == mode.display_name(&timestamp, Language::Ru)).then_some((mode, timestamp))
+}
+
+pub fn dump_display_name(operation: &Value, language: Language) -> Option<String> {
+    match generated_dump_name(operation) {
+        Some((mode, timestamp)) => Some(mode.display_name(&timestamp, language)),
+        None => operation["display_name"].as_str().map(str::to_owned),
+    }
+}
+
+impl DumpRecord {
+    pub fn display_name(&self, language: Language) -> &str {
+        match language {
+            Language::En => self.english_name.as_deref().unwrap_or(&self.name),
+            Language::Ru => &self.name,
+        }
+    }
 }
 
 pub fn list_dumps(dumps: &Path) -> Result<Vec<DumpRecord>> {
@@ -506,6 +568,8 @@ pub fn list_dumps(dumps: &Path) -> Result<Vec<DumpRecord>> {
             .unwrap_or_else(|| json!({}));
         records.push(DumpRecord {
             path: dump,
+            english_name: generated_dump_name(&operation)
+                .map(|(mode, timestamp)| mode.display_name(&timestamp, Language::En)),
             name: operation["display_name"]
                 .as_str()
                 .unwrap_or(&directory_name)
@@ -524,22 +588,33 @@ pub fn list_dumps(dumps: &Path) -> Result<Vec<DumpRecord>> {
 pub fn rename_dump(dump: &Path, name: &str) -> Result<String> {
     let name = name.trim();
     if name.is_empty() {
-        bail!("Введите название дампа.");
+        bail!(Message::from(Key::DumpNameRequired));
     }
     if name.chars().count() > 80 {
-        bail!("Название не должно превышать 80 символов.");
+        bail!(Message::from(Key::DumpNameTooLong));
     }
     let directory = dump
         .parent()
-        .context("Не удалось определить папку дампа.")?;
+        .localized_context(Message::from(Key::MissingDumpFolder))?;
     let status_path = directory.join("operation.json");
     let mut operation = if status_path.exists() {
-        let content = std::fs::read_to_string(&status_path)
-            .with_context(|| format!("Не удалось прочитать {}", status_path.display()))?;
-        let document = serde_json::from_str::<Value>(&content)
-            .with_context(|| format!("Повреждён {}", status_path.display()))?;
+        let content = std::fs::read_to_string(&status_path).with_localized_context(|| {
+            Message::new(
+                Key::ReadFileFailed,
+                vec![Argument::Text(status_path.display().to_string())],
+            )
+        })?;
+        let document = serde_json::from_str::<Value>(&content).with_localized_context(|| {
+            Message::new(
+                Key::CorruptFile,
+                vec![Argument::Text(status_path.display().to_string())],
+            )
+        })?;
         if !document.is_object() {
-            bail!("Некорректные метаданные дампа: {}", status_path.display());
+            bail!(Message::new(
+                Key::InvalidDumpMetadata,
+                vec![Argument::Text(status_path.display().to_string())]
+            ));
         }
         document
     } else {
@@ -584,11 +659,11 @@ mod tests {
             bed_temperature: 60,
         };
         assert_eq!(
-            automatic.display_name(&created_at),
+            automatic.display_name(&created_at, Language::Ru),
             "09.12.2026 18-45 · 60 °C · выдержка 5 мин · сетка 11 × 11"
         );
         assert_eq!(
-            CaptureMode::Manual { grid: 11 }.display_name(&created_at),
+            CaptureMode::Manual { grid: 11 }.display_name(&created_at, Language::Ru),
             "09.12.2026 18-45 · ручной замер · сетка 11 × 11"
         );
         assert_eq!(
@@ -597,7 +672,7 @@ mod tests {
                 soak_minutes: 0,
                 bed_temperature: 0,
             }
-            .display_name(&created_at),
+            .display_name(&created_at, Language::Ru),
             "09.12.2026 18-45 · 0 °C · выдержка 0 мин · сетка 4 × 4"
         );
     }

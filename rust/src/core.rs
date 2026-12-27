@@ -1,4 +1,5 @@
-use anyhow::{Context, Result};
+use crate::i18n::{Argument, Key, Language, LocalizedContext, Message};
+use anyhow::Result;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -14,8 +15,12 @@ pub fn application_root() -> PathBuf {
 
 pub fn ensure_directories(root: &Path) -> Result<()> {
     for name in ["dumps", "results", "logs"] {
-        std::fs::create_dir_all(root.join(name))
-            .with_context(|| format!("Не удалось создать папку данных: {}", root.display()))?;
+        std::fs::create_dir_all(root.join(name)).with_localized_context(|| {
+            Message::new(
+                Key::CreateDataFolderFailed,
+                vec![Argument::Text(root.display().to_string())],
+            )
+        })?;
     }
     Ok(())
 }
@@ -62,7 +67,11 @@ const COMPARISON_FILES: &[&str] = &[
     "comparison.json",
 ];
 
-pub fn analyze_or_reuse(root: &Path, dump: &Path) -> Result<(PathBuf, Value, bool)> {
+pub fn analyze_or_reuse(
+    root: &Path,
+    dump: &Path,
+    language: Language,
+) -> Result<(PathBuf, Value, bool)> {
     let (_, mut analysis) = crate::mesh::validate_and_analyze(dump)?;
     let hash = sha256(dump)?;
     let results = root.join("results");
@@ -82,6 +91,10 @@ pub fn analyze_or_reuse(root: &Path, dump: &Path) -> Result<(PathBuf, Value, boo
             if report["source"]["sha256"] == hash
                 && report["schema_version"] == crate::mesh::MESH_SCHEMA_VERSION
                 && report["summary"]["relative_zero_reference_mm"].is_number()
+                && crate::output::report_matches_language(
+                    &directory.join("mesh_viewer.html"),
+                    language,
+                )
             {
                 return Ok((directory, report, true));
             }
@@ -89,9 +102,9 @@ pub fn analyze_or_reuse(root: &Path, dump: &Path) -> Result<(PathBuf, Value, boo
     }
     analysis.report["source"]["sha256"] = serde_json::json!(hash);
     let directory = results.join(format!("map_{}", crate::capture::stamp()));
-    crate::output::save_map_outputs(&directory, &analysis)?;
+    crate::output::save_map_outputs(language, &directory, &analysis)?;
     if !complete(&directory, MAP_FILES) {
-        anyhow::bail!("Не удалось создать полный комплект карты.");
+        anyhow::bail!(Message::from(Key::IncompleteMapExport));
     }
     Ok((directory, analysis.report, false))
 }
@@ -100,6 +113,7 @@ pub fn compare_or_reuse(
     root: &Path,
     first: &Path,
     second: &Path,
+    language: Language,
 ) -> Result<(PathBuf, Value, bool)> {
     let first_hash = sha256(first)?;
     let second_hash = sha256(second)?;
@@ -119,23 +133,41 @@ pub fn compare_or_reuse(
             };
             if report["source"]["first_sha256"] == first_hash
                 && report["source"]["second_sha256"] == second_hash
+                && crate::output::report_matches_language(
+                    &directory.join("comparison_3d.html"),
+                    language,
+                )
             {
                 return Ok((directory, report, true));
             }
         }
     }
     let directory = results.join(format!("comparison_{}", crate::capture::stamp()));
-    compare_with_hashes(first, second, &directory, &first_hash, &second_hash)?;
+    compare_with_hashes(
+        first,
+        second,
+        &directory,
+        &first_hash,
+        &second_hash,
+        language,
+    )?;
     let report: Value =
         serde_json::from_str(&std::fs::read_to_string(directory.join("comparison.json"))?)?;
     Ok((directory, report, false))
 }
 
-pub fn compare(first: &Path, second: &Path, directory: &Path) -> Result<()> {
+pub fn compare(first: &Path, second: &Path, directory: &Path, language: Language) -> Result<()> {
     if first == second {
-        anyhow::bail!("Выберите два разных дампа.");
+        anyhow::bail!(Message::from(Key::DifferentDumpsRequired));
     }
-    compare_with_hashes(first, second, directory, &sha256(first)?, &sha256(second)?)
+    compare_with_hashes(
+        first,
+        second,
+        directory,
+        &sha256(first)?,
+        &sha256(second)?,
+        language,
+    )
 }
 
 fn compare_with_hashes(
@@ -144,9 +176,10 @@ fn compare_with_hashes(
     directory: &Path,
     first_hash: &str,
     second_hash: &str,
+    language: Language,
 ) -> Result<()> {
     if first == second {
-        anyhow::bail!("Выберите два разных дампа.");
+        anyhow::bail!(Message::from(Key::DifferentDumpsRequired));
     }
     let first_analysis = crate::mesh::analyze(first)?;
     let second_analysis = crate::mesh::analyze(second)?;
@@ -155,7 +188,7 @@ fn compare_with_hashes(
         .keys()
         .eq(second_analysis.points.keys())
     {
-        anyhow::bail!("Сетки замеров различаются; сравнение невозможно.");
+        anyhow::bail!(Message::from(Key::IncompatibleGrids));
     }
     let delta = crate::output::delta(&first_analysis.points, &second_analysis.points);
     let (xs, ys) = crate::output::axes(&delta);
@@ -165,13 +198,15 @@ fn compare_with_hashes(
     std::fs::create_dir_all(directory)?;
     crate::output::save_csv(&directory.join("delta_grid.csv"), &xs, &ys, &delta_grid)?;
     crate::output::save_heatmap(
+        language,
         &directory.join("comparison_heatmap.png"),
         &xs,
         &ys,
         &delta_grid,
-        "CC2 comparison: second minus first",
+        Key::PngComparison.text(language),
     )?;
     crate::output::save_comparison_viewer(
+        language,
         &directory.join("comparison_3d.html"),
         &xs,
         &ys,
@@ -225,4 +260,92 @@ pub fn recent_logs(root: &Path, count: usize) -> Vec<String> {
         .rev()
         .map(str::to_owned)
         .collect()
+}
+
+#[cfg(test)]
+#[expect(
+    clippy::unwrap_used,
+    reason = "tests use unwrap for concise failure reporting"
+)]
+mod localization_tests {
+    use super::*;
+    use crate::{mesh, output};
+
+    fn write_dump(path: &Path, offset: f64) {
+        use std::io::Write;
+        let mut dump = std::fs::File::create(path).unwrap();
+        for (x, y) in mesh::expected_grid_for_size(4).unwrap() {
+            writeln!(
+                dump,
+                "{}",
+                serde_json::json!({
+                    "topic": "test/api_status",
+                    "payload": {"result": {
+                        "machine_status": {"sub_status": 2901},
+                        "gcode_move": {"x": x, "y": y, "z": x as f64 / 1000.0 + offset}
+                    }}
+                })
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn localized_exports_preserve_data_and_reuse_only_matching_reports() {
+        let root =
+            std::env::temp_dir().join(format!("cc2-export-regression-{}", crate::capture::stamp()));
+        ensure_directories(&root).unwrap();
+        let first = root.join("first.jsonl");
+        let second = root.join("second.jsonl");
+        write_dump(&first, 0.0);
+        write_dump(&second, 0.1);
+        assert_eq!(mesh::validate_dump(&first).unwrap()["mesh_points"], 16);
+
+        let (ru_map, ru_report, reused) = analyze_or_reuse(&root, &first, Language::Ru).unwrap();
+        assert!(!reused);
+        let ru_html = std::fs::read(ru_map.join("mesh_viewer.html")).unwrap();
+        let (en_map, en_report, reused) = analyze_or_reuse(&root, &first, Language::En).unwrap();
+        assert!(!reused);
+        assert_ne!(ru_map, en_map);
+        assert_eq!(ru_report, en_report);
+        for file in ["mesh_grid.csv", "mesh_shape.csv", "mesh_report.json"] {
+            assert_eq!(
+                std::fs::read(ru_map.join(file)).unwrap(),
+                std::fs::read(en_map.join(file)).unwrap()
+            );
+        }
+        let ru_png = std::fs::read(ru_map.join("mesh_heatmap.png")).unwrap();
+        let en_png = std::fs::read(en_map.join("mesh_heatmap.png")).unwrap();
+        assert!(ru_png.starts_with(b"\x89PNG") && en_png.starts_with(b"\x89PNG"));
+        assert_ne!(ru_png, en_png);
+        assert_eq!(
+            std::fs::read(ru_map.join("mesh_viewer.html")).unwrap(),
+            ru_html
+        );
+        let (reopened, _, reused) = analyze_or_reuse(&root, &first, Language::Ru).unwrap();
+        assert!(reused);
+        assert_eq!(reopened, ru_map);
+
+        let (ru_comparison, ru_report, _) =
+            compare_or_reuse(&root, &first, &second, Language::Ru).unwrap();
+        let (en_comparison, en_report, reused) =
+            compare_or_reuse(&root, &first, &second, Language::En).unwrap();
+        assert!(!reused);
+        assert_eq!(ru_report, en_report);
+        assert_eq!(en_report["summary"]["point_count"], 16);
+        assert!((en_report["summary"]["mean_delta_mm"].as_f64().unwrap() - 0.1).abs() < 1e-12);
+        assert_eq!(
+            std::fs::read(ru_comparison.join("delta_grid.csv")).unwrap(),
+            std::fs::read(en_comparison.join("delta_grid.csv")).unwrap()
+        );
+        assert!(output::report_matches_language(
+            &en_comparison.join("comparison_3d.html"),
+            Language::En
+        ));
+        assert!(output::report_matches_language(
+            &ru_comparison.join("comparison_3d.html"),
+            Language::Ru
+        ));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }

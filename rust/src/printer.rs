@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, bail};
+use crate::i18n::{Argument, Key, LocalizedContext, Message};
+use anyhow::{Result, bail};
 use rumqttc::{Client, ConnectReturnCode, Event, Packet, QoS};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -35,25 +36,29 @@ impl PrinterStatus {
         self.state == 1
     }
 
-    pub fn state_name(&self) -> &'static str {
-        match self.state {
-            0 => "Инициализация",
-            1 => "Свободен",
-            2 => "Печать",
-            3 | 4 => "Работа с филаментом",
-            5 => "Автовыравнивание",
-            6 => "PID-калибровка",
-            7 => "Калибровка вибраций",
-            8 => "Самопроверка",
-            9 => "Обновление",
-            10 => "Возврат в ноль",
-            11 => "Передача файла",
-            12 => "Обработка видео",
-            13 => "Работа экструдера",
-            14 => "Аварийная остановка",
-            15 => "Восстановление после сбоя питания",
-            _ => "Неизвестное состояние",
-        }
+    pub fn state_key(&self) -> Key {
+        state_key(self.state)
+    }
+}
+
+pub fn state_key(state: i64) -> Key {
+    match state {
+        0 => Key::Initializing,
+        1 => Key::Idle,
+        2 => Key::Printing,
+        3 | 4 => Key::FilamentOperation,
+        5 => Key::BedLeveling,
+        6 => Key::PidCalibration,
+        7 => Key::VibrationCalibration,
+        8 => Key::SelfTest,
+        9 => Key::Updating,
+        10 => Key::Homing,
+        11 => Key::FileTransfer,
+        12 => Key::VideoProcessing,
+        13 => Key::ExtruderOperation,
+        14 => Key::EmergencyStop,
+        15 => Key::PowerLossRecovery,
+        _ => Key::UnknownPrinterState,
     }
 }
 
@@ -83,7 +88,8 @@ fn parse_discovery(payload: &[u8], sender: SocketAddr) -> Option<DiscoveredPrint
 }
 
 pub fn discover(timeout: Duration, directed_host: Option<&str>) -> Result<Vec<DiscoveredPrinter>> {
-    let socket = UdpSocket::bind("0.0.0.0:0").context("Не удалось открыть UDP-поиск.")?;
+    let socket =
+        UdpSocket::bind("0.0.0.0:0").localized_context(Message::from(Key::UdpOpenFailed))?;
     socket.set_broadcast(true)?;
     socket.set_read_timeout(Some(Duration::from_millis(200)))?;
     let request = br#"{"id":0,"method":7000}"#;
@@ -120,20 +126,18 @@ pub fn discover_one(host: &str) -> Result<DiscoveredPrinter> {
     discover(Duration::from_secs(3), Some(host))?
         .into_iter()
         .find(|printer| printer.host == host.trim())
-        .ok_or_else(|| {
-            anyhow::anyhow!("Принтер не ответил на UDP-запрос. Проверьте IP и LAN Only Mode.")
-        })
+        .ok_or_else(|| anyhow::anyhow!(Message::from(Key::UdpNoResponse)))
 }
 
 fn parse_status(serial: String, payload: &Value) -> Result<PrinterStatus> {
     let result = payload
         .get("result")
         .and_then(Value::as_object)
-        .context("Ответ состояния не содержит result.")?;
+        .localized_context(Message::from(Key::MissingStatusResult))?;
     let machine = result
         .get("machine_status")
         .and_then(Value::as_object)
-        .context("Ответ не содержит machine_status.")?;
+        .localized_context(Message::from(Key::MissingMachineStatus))?;
     let temperature = |section: &str| {
         let object = result.get(section).and_then(Value::as_object);
         (
@@ -171,7 +175,7 @@ impl Session {
     fn connect(host: &str, password: &str) -> Result<Self> {
         let printer = discover_one(host)?;
         if !printer.lan_only {
-            bail!("На принтере не включён LAN Only Mode.");
+            bail!(Message::from(Key::LanOnlyDisabled));
         }
         let serial = printer.serial;
         let nonce = crate::capture::stamp();
@@ -222,18 +226,21 @@ impl Session {
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
-                .context("Принтер не ответил на MQTT-подключение.")?;
+                .localized_context(Message::from(Key::MqttNoResponse))?;
             match self.receiver.recv_timeout(remaining) {
                 Ok(Ok(Event::Incoming(Packet::ConnAck(ack)))) => match ack.code {
                     ConnectReturnCode::Success => return Ok(()),
                     ConnectReturnCode::BadUserNamePassword | ConnectReturnCode::NotAuthorized => {
-                        bail!("Принтер отклонил пароль.")
+                        bail!(Message::from(Key::MqttPasswordRejected))
                     }
-                    code => bail!("MQTT-подключение отклонено: {code:?}"),
+                    code => bail!(Message::new(
+                        Key::MqttConnectionRejected,
+                        vec![Argument::Text(format!("{:?}", code))]
+                    )),
                 },
                 Ok(Err(error)) => return Err(error.into()),
                 Ok(_) => {}
-                Err(_) => bail!("Принтер не ответил на MQTT-подключение."),
+                Err(_) => bail!(Message::from(Key::MqttNoResponse)),
             }
         }
     }
@@ -243,7 +250,7 @@ impl Session {
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
-                .context("Регистрация MQTT-клиента не завершилась.")?;
+                .localized_context(Message::from(Key::MqttRegistrationFailed))?;
             match self.receiver.recv_timeout(remaining) {
                 Ok(Ok(Event::Incoming(Packet::Publish(publish)))) if publish.topic == topic => {
                     let payload: Value = serde_json::from_slice(&publish.payload)?;
@@ -253,17 +260,21 @@ impl Session {
                     {
                         return Ok(());
                     }
-                    bail!(
-                        "Регистрация отклонена: {}",
-                        payload
-                            .get("error")
-                            .and_then(Value::as_str)
-                            .unwrap_or("неизвестная ошибка")
-                    );
+                    bail!(Message::new(
+                        Key::MqttRegistrationRejected,
+                        vec![
+                            payload
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .map_or(Argument::Key(Key::UnknownError), |value| Argument::Text(
+                                    value.to_owned()
+                                ))
+                        ]
+                    ));
                 }
                 Ok(Err(error)) => return Err(error.into()),
                 Ok(_) => {}
-                Err(_) => bail!("Регистрация MQTT-клиента не завершилась."),
+                Err(_) => bail!(Message::from(Key::MqttRegistrationFailed)),
             }
         }
     }
@@ -281,7 +292,7 @@ impl Session {
         loop {
             let remaining = deadline
                 .checked_duration_since(Instant::now())
-                .context("Тайм-аут ответа принтера.")?;
+                .localized_context(Message::from(Key::PrinterResponseTimeout))?;
             match self.receiver.recv_timeout(remaining) {
                 Ok(Ok(Event::Incoming(Packet::Publish(publish))))
                     if publish.topic.ends_with("/api_response") =>
@@ -295,13 +306,19 @@ impl Session {
                         .and_then(Value::as_i64)
                         && code != 0
                     {
-                        bail!("Принтер вернул ошибку {code} для команды {method}.");
+                        bail!(Message::new(
+                            Key::PrinterCommandFailed,
+                            vec![
+                                Argument::Text(code.to_string()),
+                                Argument::Text(method.to_string())
+                            ]
+                        ));
                     }
                     return Ok(payload);
                 }
                 Ok(Err(error)) => return Err(error.into()),
                 Ok(_) => {}
-                Err(_) => bail!("Тайм-аут ответа принтера."),
+                Err(_) => bail!(Message::from(Key::PrinterResponseTimeout)),
             }
         }
     }
@@ -327,10 +344,10 @@ pub fn mesh_gcode(
     bed_temperature: u16,
 ) -> Result<(&'static str, String)> {
     if soak_minutes > 60 {
-        bail!("Выдержка должна быть в диапазоне от 0 до 60 минут.");
+        bail!(Message::from(Key::SoakOutOfRange));
     }
     if bed_temperature > 120 {
-        bail!("Температура стола должна быть в диапазоне от 0 до 120 °C.");
+        bail!(Message::from(Key::BedTemperatureOutOfRange));
     }
     let heating = if bed_temperature == 0 {
         String::new()
@@ -355,20 +372,20 @@ pub fn mesh_gcode(
                 "; CC2 Bed Mesh - temporary diagnostic mesh\nG28\n{heating}{soak}BED_MESH_CALIBRATE PROFILE=cc2_bed_mesh_4 PROBE_COUNT=4,4 BED_TEMP={bed_temperature}\nM400\n"
             ),
         )),
-        _ => bail!("Поддерживаются только сетки 11 × 11 и 4 × 4."),
+        _ => bail!(Message::from(Key::UnsupportedGrid)),
     }
 }
 
 fn upload_file(host: &str, password: &str, name: &str, body: &[u8]) -> Result<()> {
     if body.is_empty() {
-        bail!("Нельзя отправить пустой G-code файл.");
+        bail!(Message::from(Key::EmptyGcode));
     }
     let address = (host.trim(), 80)
         .to_socket_addrs()?
         .next()
-        .context("Не удалось определить адрес HTTP-загрузки.")?;
+        .localized_context(Message::from(Key::HttpUploadAddressFailed))?;
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(8))
-        .context("Не удалось подключиться к HTTP-порту принтера.")?;
+        .localized_context(Message::from(Key::HttpConnectFailed))?;
     stream.set_read_timeout(Some(Duration::from_secs(15)))?;
     stream.set_write_timeout(Some(Duration::from_secs(15)))?;
     let digest = md5::compute(body);
@@ -386,18 +403,28 @@ fn upload_file(host: &str, password: &str, name: &str, body: &[u8]) -> Result<()
     let split = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .context("Принтер вернул некорректный HTTP-ответ.")?;
+        .localized_context(Message::from(Key::InvalidHttpResponse))?;
     let header = String::from_utf8_lossy(&response[..split]);
     if !header.starts_with("HTTP/1.1 200") && !header.starts_with("HTTP/1.0 200") {
-        bail!(
-            "Загрузка G-code отклонена: {}",
-            header.lines().next().unwrap_or("HTTP-ошибка")
-        );
+        bail!(Message::new(
+            Key::GcodeUploadRejected,
+            vec![
+                header
+                    .lines()
+                    .next()
+                    .map_or(Argument::Key(Key::HttpError), |value| Argument::Text(
+                        value.to_owned()
+                    ))
+            ]
+        ));
     }
     let payload: Value = serde_json::from_slice(&response[split + 4..])
-        .context("Принтер вернул некорректный ответ загрузки.")?;
+        .localized_context(Message::from(Key::InvalidUploadResponse))?;
     if payload.get("error_code").and_then(Value::as_i64) != Some(0) {
-        bail!("Принтер отклонил G-code: {payload}");
+        bail!(Message::new(
+            Key::GcodeRejected,
+            vec![Argument::Text(payload.to_string())]
+        ));
     }
     Ok(())
 }
@@ -412,19 +439,19 @@ pub fn start_auto_leveling(
     let mut session = Session::connect(host, password)?;
     let status = session.status()?;
     if !status.is_idle() {
-        bail!(
-            "Запуск запрещён: принтер сейчас занят ({}).",
-            status.state_name()
-        );
+        bail!(Message::new(
+            Key::PrinterBusy,
+            vec![Argument::Key(status.state_key())]
+        ));
     }
     let (name, gcode) = mesh_gcode(grid, soak_minutes, bed_temperature)?;
     upload_file(host, password, name, gcode.as_bytes())?;
     let status = session.status()?;
     if !status.is_idle() {
-        bail!(
-            "Состояние принтера изменилось. Запуск отменён: {}.",
-            status.state_name()
-        );
+        bail!(Message::new(
+            Key::PrinterStateChanged,
+            vec![Argument::Key(status.state_key())]
+        ));
     }
     session.request(
         1020,
