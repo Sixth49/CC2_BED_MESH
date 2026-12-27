@@ -1,3 +1,4 @@
+use crate::i18n::{Key, Language};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -257,16 +258,30 @@ fn interpolated_height(points: &BTreeMap<(i32, i32), f64>, x: f64, y: f64) -> Op
     Some(front + (back - front) * ty)
 }
 
+pub fn screw_name_key(id: &str) -> Option<Key> {
+    Some(match id {
+        "FL" => Key::FrontLeft,
+        "FR" => Key::FrontRight,
+        "RR" => Key::RearRight,
+        "RL" => Key::RearLeft,
+        _ => return None,
+    })
+}
+
+pub fn screw_action_key(correction: f64) -> Key {
+    if correction.abs() < SCREW_ZERO_TOLERANCE_MM {
+        Key::NoAdjustment
+    } else if correction > 0.0 {
+        Key::RaiseCornerDetail
+    } else {
+        Key::LowerCornerDetail
+    }
+}
+
 fn screw(id: &str, name: &str, x: f64, y: f64, height: f64, reference: f64) -> ScrewCorrection {
     let correction = reference - height;
     let turns = correction / SCREW_PITCH_MM;
-    let action = if correction.abs() < SCREW_ZERO_TOLERANCE_MM {
-        "Не регулировать"
-    } else if correction > 0.0 {
-        "Поднять угол: против часовой стрелки, если смотреть снизу на головку винта"
-    } else {
-        "Опустить угол: по часовой стрелке, если смотреть снизу на головку винта"
-    };
+    let action = screw_action_key(correction).text(Language::Ru);
     ScrewCorrection {
         id: id.into(),
         name: name.into(),
@@ -371,10 +386,17 @@ pub fn analyze(points: &BTreeMap<(i32, i32), f64>) -> MeshGeometry {
         |x: f64, y: f64| interpolated_height(points, x, y).unwrap_or_else(|| plane.at(x, y));
     let reference = height_at_screw(27.9, 25.95);
     let screws = vec![
-        screw("FL", "Передний левый", 27.9, 25.95, reference, reference),
+        screw(
+            "FL",
+            Key::FrontLeft.text(Language::Ru),
+            27.9,
+            25.95,
+            reference,
+            reference,
+        ),
         screw(
             "FR",
-            "Передний правый",
+            Key::FrontRight.text(Language::Ru),
             227.15,
             25.95,
             height_at_screw(227.15, 25.95),
@@ -382,7 +404,7 @@ pub fn analyze(points: &BTreeMap<(i32, i32), f64>) -> MeshGeometry {
         ),
         screw(
             "RR",
-            "Задний правый",
+            Key::RearRight.text(Language::Ru),
             227.15,
             225.5,
             height_at_screw(227.15, 225.5),
@@ -390,7 +412,7 @@ pub fn analyze(points: &BTreeMap<(i32, i32), f64>) -> MeshGeometry {
         ),
         screw(
             "RL",
-            "Задний левый",
+            Key::RearLeft.text(Language::Ru),
             27.9,
             225.5,
             height_at_screw(27.9, 225.5),

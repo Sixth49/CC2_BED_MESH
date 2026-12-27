@@ -4,10 +4,11 @@ mod mesh_view;
 mod ui;
 
 use anyhow::{Result, bail};
+use cc2_bed_mesh::i18n::{Argument, Key, Language, Message};
 use cc2_bed_mesh::{core, mesh, output};
 use std::path::{Path, PathBuf};
 
-fn run_with_large_stack<F>(operation: &str, work: F) -> Result<()>
+fn run_with_large_stack<F>(operation: Key, work: F) -> Result<()>
 where
     F: FnOnce() -> Result<()> + Send + 'static,
 {
@@ -15,33 +16,61 @@ where
         .stack_size(8 * 1024 * 1024)
         .spawn(work)?
         .join()
-        .map_err(|_| anyhow::anyhow!("Поток {operation} завершился с ошибкой"))?
+        .map_err(|_| {
+            anyhow::anyhow!(Message::new(
+                Key::CliThreadFailed,
+                vec![Argument::Key(operation)]
+            ))
+        })?
 }
 
-fn map(dump: &Path, directory: &Path) -> Result<()> {
+fn map(dump: &Path, directory: &Path, language: Language) -> Result<()> {
     let dump = dump.to_path_buf();
     let directory = directory.to_path_buf();
-    run_with_large_stack("построения карты", move || {
+    run_with_large_stack(Key::CliMapWork, move || {
         let mut analysis = mesh::analyze(&dump)?;
         analysis.report["source"]["sha256"] = serde_json::json!(core::sha256(&dump)?);
-        output::save_map_outputs(&directory, &analysis)?;
-        println!("Карта сохранена: {}", directory.display());
+        output::save_map_outputs(language, &directory, &analysis)?;
+        println!(
+            "{}",
+            language.format(
+                Key::CliMapSaved,
+                &[Argument::Text(directory.display().to_string())]
+            )
+        );
         Ok(())
     })
 }
 
-fn compare(first: &Path, second: &Path, directory: &Path) -> Result<()> {
+fn compare(first: &Path, second: &Path, directory: &Path, language: Language) -> Result<()> {
     let first = first.to_path_buf();
     let second = second.to_path_buf();
     let directory = directory.to_path_buf();
-    run_with_large_stack("сравнения", move || {
-        core::compare(&first, &second, &directory)?;
-        println!("Сравнение сохранено: {}", directory.display());
+    run_with_large_stack(Key::CliComparisonWork, move || {
+        core::compare(&first, &second, &directory, language)?;
+        println!(
+            "{}",
+            language.format(
+                Key::CliComparisonSaved,
+                &[Argument::Text(directory.display().to_string())]
+            )
+        );
         Ok(())
     })
 }
 
-fn main() -> Result<()> {
+fn main() -> std::process::ExitCode {
+    let language = Language::load(&core::application_root());
+    match run(language) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", language.describe(&error));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(language: Language) -> Result<()> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("analyze") => {
@@ -59,7 +88,7 @@ fn main() -> Result<()> {
         Some("map") => {
             let dump = PathBuf::from(args.next().unwrap_or_default());
             let directory = PathBuf::from(args.next().unwrap_or_else(|| "results/map_rust".into()));
-            map(&dump, &directory)?;
+            map(&dump, &directory, language)?;
         }
         Some("compare") => {
             let first = PathBuf::from(args.next().unwrap_or_default());
@@ -68,7 +97,7 @@ fn main() -> Result<()> {
                 args.next()
                     .unwrap_or_else(|| "results/comparison_rust".into()),
             );
-            compare(&first, &second, &directory)?;
+            compare(&first, &second, &directory, language)?;
         }
         Some("--smoke-test") => {
             let root = core::application_root();
@@ -78,10 +107,8 @@ fn main() -> Result<()> {
                 serde_json::json!({"ok":true,"application":"CC2 Bed Mesh Rust GUI","root":root})
             );
         }
-        None => ui::run()?,
-        _ => bail!(
-            "CC2 Bed Mesh Rust\n\nКоманды:\n  analyze <дамп.jsonl>\n  validate <дамп.jsonl>\n  map <дамп.jsonl> <папка результата>\n  compare <первый.jsonl> <второй.jsonl> <папка>\n  --smoke-test"
-        ),
+        None => ui::run(language)?,
+        _ => bail!(Message::from(Key::CliHelp)),
     }
     Ok(())
 }
@@ -115,7 +142,7 @@ mod tests {
         }
         let first = capture("live_capture_01");
         let second = capture("live_capture_02");
-        compare(&first, &second, directory).unwrap();
+        compare(&first, &second, directory, Language::Ru).unwrap();
         let report: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(directory.join("comparison.json")).unwrap(),
         )
@@ -150,18 +177,18 @@ mod tests {
         let first = capture("live_capture_01");
         let second = capture("live_capture_02");
 
-        let (map_path, _, map_reused) = core::analyze_or_reuse(root, &first).unwrap();
+        let (map_path, _, map_reused) = core::analyze_or_reuse(root, &first, Language::Ru).unwrap();
         assert!(!map_reused);
-        let (same_map, _, map_reused) = core::analyze_or_reuse(root, &first).unwrap();
+        let (same_map, _, map_reused) = core::analyze_or_reuse(root, &first, Language::Ru).unwrap();
         assert!(map_reused);
         assert_eq!(map_path, same_map);
         assert_eq!(std::fs::read_dir(root.join("results")).unwrap().count(), 1);
 
         let (comparison_path, _, comparison_reused) =
-            core::compare_or_reuse(root, &first, &second).unwrap();
+            core::compare_or_reuse(root, &first, &second, Language::Ru).unwrap();
         assert!(!comparison_reused);
         let (same_comparison, _, comparison_reused) =
-            core::compare_or_reuse(root, &first, &second).unwrap();
+            core::compare_or_reuse(root, &first, &second, Language::Ru).unwrap();
         assert!(comparison_reused);
         assert_eq!(comparison_path, same_comparison);
         assert_eq!(std::fs::read_dir(root.join("results")).unwrap().count(), 2);

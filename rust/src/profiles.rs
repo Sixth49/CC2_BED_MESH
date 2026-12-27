@@ -1,4 +1,5 @@
-use anyhow::{Context, Result, bail};
+use crate::i18n::{Argument, Key, LocalizedContext, Message};
+use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -68,7 +69,7 @@ fn crypt(input: &[u8], operation: CryptOperation) -> Result<Vec<u8>> {
     }
 
     let source_length =
-        u32::try_from(input.len()).context("Пароль слишком длинный для Windows DPAPI.")?;
+        u32::try_from(input.len()).localized_context(Message::from(Key::DpapiPasswordTooLong))?;
     let mut source_buffer = input.to_vec();
     let source = CRYPT_INTEGER_BLOB {
         cbData: source_length,
@@ -103,7 +104,7 @@ fn crypt(input: &[u8], operation: CryptOperation) -> Result<Vec<u8>> {
         }
     };
     if ok == 0 {
-        bail!("Windows DPAPI не смог обработать сохранённый пароль.");
+        bail!(Message::from(Key::DpapiPasswordFailed));
     }
     let target_length = target.cbData as usize;
     let target = LocalBuffer(target.pbData);
@@ -111,7 +112,7 @@ fn crypt(input: &[u8], operation: CryptOperation) -> Result<Vec<u8>> {
         if target_length == 0 {
             return Ok(Vec::new());
         }
-        bail!("Windows DPAPI вернул некорректный буфер.");
+        bail!(Message::from(Key::DpapiInvalidBuffer));
     }
     // SAFETY: successful DPAPI returned a buffer of exactly cbData bytes. The
     // guard keeps it alive during copying and releases it on every return path.
@@ -125,7 +126,7 @@ pub fn protect_password(password: &str) -> Result<String> {
 }
 #[cfg(not(windows))]
 pub fn protect_password(_: &str) -> Result<String> {
-    bail!("Сохранение пароля поддерживается только в Windows.")
+    bail!(Message::from(Key::DpapiSaveWindowsOnly))
 }
 #[cfg(windows)]
 pub fn unprotect_password(encoded: &str) -> Result<String> {
@@ -136,7 +137,7 @@ pub fn unprotect_password(encoded: &str) -> Result<String> {
 }
 #[cfg(not(windows))]
 pub fn unprotect_password(_: &str) -> Result<String> {
-    bail!("Чтение пароля поддерживается только в Windows.")
+    bail!(Message::from(Key::DpapiReadWindowsOnly))
 }
 
 fn settings_path(root: &Path) -> PathBuf {
@@ -148,12 +149,25 @@ fn read_stored(root: &Path) -> Result<Vec<StoredProfile>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let content = std::fs::read_to_string(&path)
-        .with_context(|| format!("Не удалось прочитать профили: {}", path.display()))?;
-    let document: serde_json::Value = serde_json::from_str(&content)
-        .with_context(|| format!("Повреждён файл профилей: {}", path.display()))?;
-    serde_json::from_value(document["profiles"].clone())
-        .with_context(|| format!("Некорректный список профилей: {}", path.display()))
+    let content = std::fs::read_to_string(&path).with_localized_context(|| {
+        Message::new(
+            Key::ReadProfilesFailed,
+            vec![Argument::Text(path.display().to_string())],
+        )
+    })?;
+    let document: serde_json::Value =
+        serde_json::from_str(&content).with_localized_context(|| {
+            Message::new(
+                Key::CorruptProfilesFile,
+                vec![Argument::Text(path.display().to_string())],
+            )
+        })?;
+    serde_json::from_value(document["profiles"].clone()).with_localized_context(|| {
+        Message::new(
+            Key::InvalidProfiles,
+            vec![Argument::Text(path.display().to_string())],
+        )
+    })
 }
 
 fn write_stored(root: &Path, profiles: &mut [StoredProfile]) -> Result<()> {
@@ -163,15 +177,23 @@ fn write_stored(root: &Path, profiles: &mut [StoredProfile]) -> Result<()> {
     let temporary = root.join("settings.json.tmp");
     let content = serde_json::to_string_pretty(&serde_json::json!({"profiles":profiles}))?;
     {
-        let mut file = std::fs::File::create(&temporary)
-            .with_context(|| format!("Не удалось создать {}", temporary.display()))?;
+        let mut file = std::fs::File::create(&temporary).with_localized_context(|| {
+            Message::new(
+                Key::CreateFileFailed,
+                vec![Argument::Text(temporary.display().to_string())],
+            )
+        })?;
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
     }
     if let Err(error) = std::fs::rename(&temporary, &path) {
         let _ = std::fs::remove_file(&temporary);
-        return Err(error)
-            .with_context(|| format!("Не удалось атомарно обновить {}", path.display()));
+        return Err(error).with_localized_context(|| {
+            Message::new(
+                Key::ReplaceFileFailed,
+                vec![Argument::Text(path.display().to_string())],
+            )
+        });
     }
     Ok(())
 }
@@ -192,7 +214,7 @@ pub fn load(root: &Path) -> Result<Vec<Profile>> {
 pub fn save(root: &Path, host: &str, name: &str, password: &str) -> Result<()> {
     let host = host.trim();
     if host.is_empty() || password.is_empty() {
-        bail!("Для сохранения профиля нужны IP-адрес и пароль.");
+        bail!(Message::from(Key::ProfileCredentialsRequired));
     }
     let mut profiles = read_stored(root)?;
     let previous = profiles
@@ -214,13 +236,13 @@ pub fn save(root: &Path, host: &str, name: &str, password: &str) -> Result<()> {
 
 pub fn rename(root: &Path, host: &str, name: &str) -> Result<()> {
     if name.trim().is_empty() {
-        bail!("Название принтера не может быть пустым.");
+        bail!(Message::from(Key::ProfileNameRequired));
     }
     let mut profiles = read_stored(root)?;
     let profile = profiles
         .iter_mut()
         .find(|item| item.host == host)
-        .ok_or_else(|| anyhow::anyhow!("Сохранённый принтер не найден."))?;
+        .ok_or_else(|| anyhow::anyhow!(Message::from(Key::ProfileNotFound)))?;
     profile.name = name.trim().into();
     write_stored(root, &mut profiles)
 }
@@ -230,7 +252,7 @@ pub fn delete(root: &Path, host: &str) -> Result<()> {
     let old_len = profiles.len();
     profiles.retain(|item| item.host != host);
     if old_len == profiles.len() {
-        bail!("Сохранённый принтер не найден.");
+        bail!(Message::from(Key::ProfileNotFound));
     }
     write_stored(root, &mut profiles)
 }
