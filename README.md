@@ -16,7 +16,7 @@
 
   **[Скачать для Windows](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)** · [Быстрый старт](#быстрый-старт) · [Документация](#документация)
 
-  <img src="assets/screenshots/bed-mesh-overview.png" alt="Карта стола 11 × 11 с 3D-поверхностью, тепловой картой и статистикой в тёмной теме">
+  <img src="assets/screenshots/bed-mesh-dark.png" alt="Карта стола 11 × 11 с 3D-поверхностью, тепловой картой и статистикой в тёмной теме">
 </div>
 
 ## Зачем нужен CC2 Bed Mesh

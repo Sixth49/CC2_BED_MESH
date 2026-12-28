@@ -16,7 +16,7 @@
 
   **[Download for Windows](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)** · [Quick start](#quick-start) · [Documentation](#documentation)
 
-  <img src="assets/screenshots/bed-mesh-overview.png" alt="An 11 × 11 bed map with a 3D surface, heatmap, and measurement statistics in the dark theme">
+  <img src="assets/screenshots/bed-mesh-dark.png" alt="An 11 × 11 bed map with a 3D surface, heatmap, and measurement statistics in the dark theme">
 </div>
 
 ## Why CC2 Bed Mesh
