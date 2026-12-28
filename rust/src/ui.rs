@@ -1,8 +1,8 @@
 use crate::mesh_view::{self, Camera, HeatmapView, MeshData, PlotMode};
 use crate::ui_style::{
     BUTTON_HEIGHT, FONT_CAPTION, FONT_PAGE, FONT_SECTION, Palette, SPACE_L, SPACE_M, SPACE_S, card,
-    configure_style, danger_button, metric, primary_button, secondary_button, section_heading,
-    status_dot,
+    configure_style, danger_button, metric, paired_panels, password_visibility, primary_button,
+    secondary_button, section_heading, status_dot,
 };
 use anyhow::{Result, anyhow};
 use cc2_bed_mesh::capture::{
@@ -169,6 +169,7 @@ struct Cc2App {
     selected_profile: Option<usize>,
     host: String,
     password: String,
+    password_visible: bool,
     profile_name: String,
     save_profile: bool,
     connected: bool,
@@ -200,6 +201,7 @@ struct Cc2App {
     map_mode: MapMode,
     comparison_tab: ComparisonTab,
     map_plot: PlotMode,
+    result_generation: u64,
     comparison_plot: PlotMode,
     confirm_cancel_capture: bool,
     confirm_delete_profile: bool,
@@ -241,6 +243,7 @@ impl Cc2App {
             selected_profile: None,
             host: String::new(),
             password: String::new(),
+            password_visible: false,
             profile_name: String::new(),
             save_profile: true,
             connected: false,
@@ -272,6 +275,7 @@ impl Cc2App {
             map_mode: MapMode::Absolute,
             comparison_tab: ComparisonTab::Separate,
             map_plot: PlotMode::Combined,
+            result_generation: 0,
             comparison_plot: PlotMode::Heatmap,
             confirm_cancel_capture: false,
             confirm_delete_profile: false,
@@ -449,6 +453,8 @@ impl Cc2App {
                         self.camera.reset();
                         self.heatmap.reset();
                         self.map_mode = MapMode::Absolute;
+                        self.map_plot = PlotMode::Combined;
+                        self.result_generation = self.result_generation.wrapping_add(1);
                         self.page = Page::Result;
                         self.status = if reused {
                             Key::MapReused.into()
@@ -747,6 +753,7 @@ impl Cc2App {
             self.selected_profile = Some(index);
             self.host = profile.host;
             self.password = profile.password;
+            self.password_visible = false;
             self.profile_name = profile.name;
             self.connected = false;
             self.printer_status = None;
@@ -1108,127 +1115,155 @@ impl Cc2App {
                     return;
                 }
                 if ui.available_width() >= 880.0 {
-                    ui.columns(2, |columns| {
-                        self.connection_form(&mut columns[0]);
-                        self.measurement_form(&mut columns[1]);
+                    paired_panels(ui, |ui, index| {
+                        if index == 0 {
+                            self.connection_form(ui);
+                        } else {
+                            self.measurement_form(ui);
+                        }
                     });
                 } else {
-                    self.connection_form(ui);
+                    card(ui, |ui| self.connection_form(ui));
                     ui.add_space(SPACE_L);
-                    self.measurement_form(ui);
+                    card(ui, |ui| self.measurement_form(ui));
                 }
             });
     }
 
     fn connection_form(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
-        card(ui, |ui| {
-            section_heading(
-                ui,
-                Key::PrinterConnection.text(language),
-                Key::PrinterConnectionHint.text(language),
-            );
-            let form_width = ui.available_width();
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(Key::PrinterSearch.text(language))
-                        .strong()
-                        .color(Palette::of(ui).text),
-                );
-                if ui
-                    .add_enabled(
-                        !self.busy,
-                        secondary_button(Key::FindPrinters.text(language)),
-                    )
-                    .clicked()
-                {
-                    self.discover_printers();
-                }
-            });
-            if !self.discovered.is_empty() {
-                let mut selected = None;
-                for (index, printer) in self.discovered.iter().enumerate() {
-                    if ui
-                        .add(secondary_button(&format!(
-                            "{} · {} · {}",
-                            printer.name, printer.model, printer.host
-                        )))
-                        .clicked()
-                    {
-                        selected = Some(index);
-                    }
-                }
-                if let Some(index) = selected {
-                    self.select_discovered(index);
-                }
-            }
-            ui.add_space(SPACE_M);
+
+        section_heading(
+            ui,
+            Key::PrinterConnection.text(language),
+            Key::PrinterConnectionHint.text(language),
+        );
+        let form_width = (ui.available_width() - 8.0).max(40.0);
+        ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new(Key::SavedPrinters.text(language))
+                RichText::new(Key::FindPrinterStep.text(language))
                     .strong()
                     .color(Palette::of(ui).text),
             );
-            let selected_text = self
-                .selected_profile
-                .and_then(|index| self.profiles.get(index))
-                .map(|profile| profile.name.clone())
-                .unwrap_or_else(|| Key::ChooseProfile.text(language).into());
-            let mut selection = None;
-            ComboBox::from_id_salt("printer_profiles")
-                .selected_text(selected_text)
-                .width(form_width)
-                .show_ui(ui, |ui| {
-                    for (index, profile) in self.profiles.iter().enumerate() {
-                        if ui
-                            .selectable_label(
-                                self.selected_profile == Some(index),
-                                format!("{} · {}", profile.name, profile.host),
-                            )
-                            .clicked()
-                        {
-                            selection = Some(index);
-                        }
-                    }
-                });
-            if let Some(index) = selection {
-                self.select_profile(index);
-            }
-            ui.add_space(SPACE_M);
-            ui.label(RichText::new(Key::IpAddress.text(language)).color(Palette::of(ui).muted));
-            ui.add_enabled(
-                !self.busy,
-                egui::TextEdit::singleline(&mut self.host)
-                    .hint_text(Key::IpExample.text(language))
-                    .desired_width(form_width),
-            );
-            ui.label(RichText::new(Key::Password.text(language)).color(Palette::of(ui).muted));
-            ui.add_enabled(
-                !self.busy,
-                egui::TextEdit::singleline(&mut self.password)
-                    .password(true)
-                    .hint_text(Key::LanPassword.text(language))
-                    .desired_width(form_width),
-            );
-            ui.label(RichText::new(Key::ProfileName.text(language)).color(Palette::of(ui).muted));
-            ui.add_enabled(
-                !self.busy,
-                egui::TextEdit::singleline(&mut self.profile_name)
-                    .hint_text(Key::Optional.text(language))
-                    .desired_width(form_width),
-            );
-            ui.checkbox(&mut self.save_profile, Key::SavePrinter.text(language));
-            ui.add_space(SPACE_M);
             if ui
                 .add_enabled(
-                    !self.busy && !self.host.trim().is_empty() && !self.password.is_empty(),
-                    primary_button(ui, Key::ConnectReadStatus.text(language)),
+                    !self.busy,
+                    if !self.connected && self.host.trim().is_empty() {
+                        primary_button(ui, Key::FindPrinters.text(language))
+                    } else {
+                        secondary_button(Key::FindPrinters.text(language))
+                    },
                 )
                 .clicked()
             {
-                self.connected = false;
-                self.connect();
+                self.discover_printers();
             }
         });
+        if !self.discovered.is_empty() {
+            let mut selected = None;
+            for (index, printer) in self.discovered.iter().enumerate() {
+                if ui
+                    .add(secondary_button(&format!(
+                        "{} · {} · {}",
+                        printer.name, printer.model, printer.host
+                    )))
+                    .clicked()
+                {
+                    selected = Some(index);
+                }
+            }
+            if let Some(index) = selected {
+                self.select_discovered(index);
+            }
+        }
+        ui.add_space(SPACE_M);
+        ui.label(
+            RichText::new(Key::SavedPrinters.text(language))
+                .strong()
+                .color(Palette::of(ui).text),
+        );
+        let selected_text = self
+            .selected_profile
+            .and_then(|index| self.profiles.get(index))
+            .map(|profile| profile.name.clone())
+            .unwrap_or_else(|| Key::ChooseProfile.text(language).into());
+        let mut selection = None;
+        ComboBox::from_id_salt("printer_profiles")
+            .selected_text(selected_text)
+            .width(form_width)
+            .show_ui(ui, |ui| {
+                for (index, profile) in self.profiles.iter().enumerate() {
+                    if ui
+                        .selectable_label(
+                            self.selected_profile == Some(index),
+                            format!("{} · {}", profile.name, profile.host),
+                        )
+                        .clicked()
+                    {
+                        selection = Some(index);
+                    }
+                }
+            });
+        if let Some(index) = selection {
+            self.select_profile(index);
+        }
+        ui.add_space(SPACE_M);
+        ui.separator();
+        ui.label(RichText::new(Key::ConnectPrinterStep.text(language)).strong());
+        ui.label(RichText::new(Key::IpAddress.text(language)).color(Palette::of(ui).muted));
+        ui.add_enabled(
+            !self.busy,
+            egui::TextEdit::singleline(&mut self.host)
+                .hint_text(Key::IpExample.text(language))
+                .desired_width(form_width),
+        );
+        ui.label(RichText::new(Key::Password.text(language)).color(Palette::of(ui).muted));
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - BUTTON_HEIGHT - ui.spacing().item_spacing.x - 8.0)
+                .max(40.0);
+            ui.add_enabled(
+                !self.busy,
+                egui::TextEdit::singleline(&mut self.password)
+                    .password(!self.password_visible)
+                    .hint_text(Key::LanPassword.text(language))
+                    .desired_width(width)
+                    .min_size(Vec2::new(0.0, BUTTON_HEIGHT)),
+            );
+            let label = if self.password_visible {
+                Key::HidePassword
+            } else {
+                Key::ShowPassword
+            };
+            password_visibility(ui, &mut self.password_visible, label.text(language));
+        });
+        ui.label(RichText::new(Key::ProfileName.text(language)).color(Palette::of(ui).muted));
+        ui.add_enabled(
+            !self.busy,
+            egui::TextEdit::singleline(&mut self.profile_name)
+                .hint_text(Key::Optional.text(language))
+                .desired_width(form_width),
+        );
+        ui.checkbox(&mut self.save_profile, Key::SavePrinter.text(language));
+        ui.add_space(SPACE_M);
+        if ui
+            .add_enabled(
+                !self.busy && !self.host.trim().is_empty() && !self.password.is_empty(),
+                primary_button(ui, Key::ConnectReadStatus.text(language)),
+            )
+            .clicked()
+        {
+            self.connected = false;
+            self.connect();
+        }
+
+        ui.small(
+            if self.connected {
+                Key::ReadyMeasurementHint
+            } else {
+                Key::EnterConnectionHint
+            }
+            .text(language),
+        );
         ui.add_space(SPACE_L);
         if let Some(printer_status) = self.printer_status.clone() {
             card(ui, |ui| {
@@ -1334,85 +1369,83 @@ impl Cc2App {
 
     fn measurement_form(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
-        card(ui, |ui| {
-            ui.label(
-                RichText::new(Key::PrepareMeasurement.text(language))
-                    .size(FONT_SECTION)
-                    .strong()
-                    .color(Palette::of(ui).text),
-            );
-            ui.label(
-                RichText::new(Key::AutomaticMeasurementHint.text(language))
-                    .color(Palette::of(ui).muted),
-            );
-            ui.add_space(SPACE_S);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(Key::Grid.text(language));
-                ui.selectable_value(
-                    &mut self.grid_size,
-                    11,
-                    Key::GridStandardShort.text(language),
+
+        ui.label(
+            RichText::new(Key::StartMeasurementStep.text(language))
+                .size(FONT_SECTION)
+                .strong()
+                .color(Palette::of(ui).text),
+        );
+        ui.label(
+            RichText::new(Key::AutomaticMeasurementHint.text(language))
+                .color(Palette::of(ui).muted),
+        );
+        ui.add_space(SPACE_S);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(Key::Grid.text(language));
+            ui.selectable_value(
+                &mut self.grid_size,
+                11,
+                Key::GridStandardShort.text(language),
+            )
+            .on_hover_text(Key::StandardGrid.text(language));
+            ui.selectable_value(&mut self.grid_size, 4, Key::GridQuickShort.text(language))
+                .on_hover_text(Key::QuickGrid.text(language));
+        });
+        ui.add_space(SPACE_S);
+        let slider_width = (ui.available_width() - 172.0).clamp(68.0, 210.0);
+        ui.spacing_mut().slider_width = slider_width;
+        egui::Grid::new("measurement_settings")
+            .num_columns(2)
+            .spacing([SPACE_L, SPACE_M])
+            .show(ui, |ui| {
+                ui.label(Key::BedTemperature.text(language));
+                ui.add_sized(
+                    [slider_width, BUTTON_HEIGHT],
+                    egui::Slider::new(&mut self.bed_temperature, 0..=120).suffix(" °C"),
+                );
+                ui.end_row();
+                ui.label(Key::HeatSoak.text(language));
+                ui.add_sized(
+                    [slider_width, BUTTON_HEIGHT],
+                    egui::Slider::new(&mut self.soak_minutes, 0..=60)
+                        .suffix(Key::MinutesSuffix.text(language)),
+                );
+                ui.end_row();
+            });
+        ui.add_space(SPACE_S);
+        ui.checkbox(&mut self.auto_finish, Key::AutoFinishHint.text(language));
+        ui.label(RichText::new(Key::HeatSoakHint.text(language)).color(Palette::of(ui).muted));
+        ui.add_space(SPACE_S);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy && self.connected,
+                    primary_button(ui, Key::StartLevelingAndRecording.text(language)),
                 )
-                .on_hover_text(Key::StandardGrid.text(language));
-                ui.selectable_value(&mut self.grid_size, 4, Key::GridQuickShort.text(language))
-                    .on_hover_text(Key::QuickGrid.text(language));
-            });
-            ui.add_space(SPACE_S);
-            let slider_width = (ui.available_width() - 172.0).clamp(68.0, 210.0);
-            ui.spacing_mut().slider_width = slider_width;
-            egui::Grid::new("measurement_settings")
-                .num_columns(2)
-                .spacing([SPACE_L, SPACE_M])
-                .show(ui, |ui| {
-                    ui.label(Key::BedTemperature.text(language));
-                    ui.add_sized(
-                        [slider_width, BUTTON_HEIGHT],
-                        egui::Slider::new(&mut self.bed_temperature, 0..=120).suffix(" °C"),
-                    );
-                    ui.end_row();
-                    ui.label(Key::HeatSoak.text(language));
-                    ui.add_sized(
-                        [slider_width, BUTTON_HEIGHT],
-                        egui::Slider::new(&mut self.soak_minutes, 0..=60)
-                            .suffix(Key::MinutesSuffix.text(language)),
-                    );
-                    ui.end_row();
-                });
-            ui.add_space(SPACE_S);
-            ui.checkbox(&mut self.auto_finish, Key::AutoFinishHint.text(language));
-            ui.label(RichText::new(Key::HeatSoakHint.text(language)).color(Palette::of(ui).muted));
-            ui.add_space(SPACE_S);
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.busy && self.connected,
-                        primary_button(ui, Key::StartLevelingAndRecording.text(language)),
-                    )
-                    .clicked()
-                {
-                    self.confirm_auto_leveling = true;
-                }
-                if ui
-                    .add_enabled(
-                        !self.busy && self.connected,
-                        secondary_button(Key::ManualRecording.text(language)),
-                    )
-                    .clicked()
-                {
-                    self.start_capture();
-                }
-            });
-            if !self.connected {
-                ui.label(
-                    RichText::new(Key::NeedPrinter.text(language)).color(Palette::of(ui).muted),
-                );
-            } else {
-                ui.label(
-                    RichText::new(Key::StartLevelingWarning.text(language))
-                        .color(Palette::of(ui).warning),
-                );
+                .clicked()
+            {
+                self.confirm_auto_leveling = true;
+            }
+            if ui
+                .add_enabled(
+                    !self.busy && self.connected,
+                    secondary_button(Key::ManualRecording.text(language)),
+                )
+                .clicked()
+            {
+                self.start_capture();
             }
         });
+        if !self.connected {
+            ui.label(RichText::new(Key::NeedPrinter.text(language)).color(Palette::of(ui).muted));
+        } else {
+            ui.label(
+                RichText::new(Key::StartLevelingWarning.text(language))
+                    .color(Palette::of(ui).warning),
+            );
+        }
+
         ui.add_space(SPACE_L);
     }
 
@@ -1626,22 +1659,26 @@ impl Cc2App {
         ui.small(Key::DumpLibraryHint.text(language));
         ui.add_space(SPACE_S);
         if ui.available_width() >= 760.0 {
-            ui.columns(2, |columns| {
-                self.dump_list(&mut columns[0], f32::INFINITY);
-                ScrollArea::vertical()
-                    .id_salt("dump_details_scroll")
-                    .show(&mut columns[1], |ui| self.dump_details(ui));
+            paired_panels(ui, |ui, index| {
+                if index == 0 {
+                    self.dump_list(ui);
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("dump_details_scroll")
+                        .show(ui, |ui| self.dump_details(ui));
+                }
             });
         } else {
-            let height = (ui.available_height() * 0.46).clamp(100.0, 320.0);
-            self.dump_list(ui, height);
+            card(ui, |ui| self.dump_list(ui));
             ScrollArea::vertical()
                 .id_salt("dump_details_scroll")
-                .show(ui, |ui| self.dump_details(ui));
+                .show(ui, |ui| {
+                    card(ui, |ui| self.dump_details(ui));
+                });
         }
     }
 
-    fn dump_list(&mut self, ui: &mut egui::Ui, height: f32) {
+    fn dump_list(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
         ui.label(
             RichText::new(language.format(
@@ -1651,57 +1688,54 @@ impl Cc2App {
             .strong(),
         );
         if self.dumps.is_empty() {
-            section_heading(
-                ui,
-                Key::NoLocalDumps.text(language),
-                Key::NoLocalDumpsHint.text(language),
-            );
+            ui.label(Key::NoLocalDumpsHint.text(language));
+            return;
         }
+        let current = self
+            .selected_dump
+            .as_ref()
+            .and_then(|path| self.dumps.iter().find(|record| &record.path == path))
+            .map_or_else(
+                || Key::NoSelection.text(language),
+                |record| record.display_name(language),
+            );
         let mut selection = None;
-        ScrollArea::vertical()
-            .id_salt("dump_rows")
-            .max_height(height)
-            .show(ui, |ui| {
-                let palette = Palette::of(ui);
+        ComboBox::from_id_salt("library_dump_selection")
+            .selected_text(current)
+            .width(ui.available_width())
+            .height(300.0)
+            .show_ui(ui, |ui| {
                 for (index, record) in self.dumps.iter().enumerate() {
                     let selected = self.selected_dump.as_ref() == Some(&record.path);
-                    let created = chrono::DateTime::parse_from_rfc3339(&record.created_at)
-                        .map(|date| date.format("%d.%m.%Y %H:%M:%S").to_string())
-                        .unwrap_or_else(|_| record.created_at.clone());
-                    let (state, color) = if record.status == "completed" {
-                        (Key::Completed, palette.success)
-                    } else {
-                        (Key::Incomplete, palette.warning)
-                    };
-                    Frame::new()
-                        .fill(if selected {
-                            palette.selection
-                        } else {
-                            palette.panel
-                        })
-                        .inner_margin(Margin::symmetric(8, 6))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            if ui
-                                .selectable_label(selected, record.display_name(language))
-                                .clicked()
-                            {
-                                selection = Some(index);
-                            }
-                            ui.horizontal_wrapped(|ui| {
-                                ui.small(created);
-                                ui.label(
-                                    RichText::new(state.text(language))
-                                        .size(FONT_CAPTION)
-                                        .color(color),
-                                );
-                            });
-                        });
+                    if ui
+                        .selectable_label(selected, record.display_name(language))
+                        .on_hover_text(&record.created_at)
+                        .clicked()
+                    {
+                        selection = Some(index);
+                    }
                 }
             });
         if let Some(index) = selection {
             self.selected_dump = Some(self.dumps[index].path.clone());
             self.dump_rename.clear();
+        }
+        if let Some(record) = self
+            .selected_dump
+            .as_ref()
+            .and_then(|path| self.dumps.iter().find(|record| &record.path == path))
+        {
+            let created = chrono::DateTime::parse_from_rfc3339(&record.created_at)
+                .map(|date| date.format("%d.%m.%Y %H:%M:%S").to_string())
+                .unwrap_or_else(|_| record.created_at.clone());
+            ui.small(created);
+            let palette = Palette::of(ui);
+            let (state, color) = if record.status == "completed" {
+                (Key::Completed, palette.success)
+            } else {
+                (Key::Incomplete, palette.warning)
+            };
+            ui.label(RichText::new(state.text(language)).color(color));
         }
     }
 
@@ -1713,7 +1747,7 @@ impl Cc2App {
                 .iter()
                 .find(|record| record.path == path)
                 .cloned();
-            card(ui, |ui| {
+            ui.scope(|ui| {
                 ui.label(
                     RichText::new(Key::SelectedFile.text(language))
                         .size(FONT_SECTION)
@@ -1786,7 +1820,7 @@ impl Cc2App {
                 });
             });
         } else {
-            card(ui, |ui| {
+            ui.scope(|ui| {
                 section_heading(
                     ui,
                     Key::SelectedFile.text(language),
@@ -1804,7 +1838,7 @@ impl Cc2App {
         selected: &mut Option<PathBuf>,
         dumps: &[DumpRecord],
     ) {
-        card(ui, |ui| {
+        ui.scope(|ui| {
             ui.set_min_height(68.0);
             ui.label(
                 RichText::new(title)
@@ -1829,9 +1863,18 @@ impl Cc2App {
                         );
                     }
                 });
+            let filename = selected
+                .as_ref()
+                .map(|path| {
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| "—".into());
+            let response = ui.small(filename);
             if let Some(path) = selected.as_ref() {
-                ui.small(path.file_name().unwrap_or_default().to_string_lossy())
-                    .on_hover_text(path.display().to_string());
+                response.on_hover_text(path.display().to_string());
             }
         });
     }
@@ -1871,14 +1914,11 @@ impl Cc2App {
             }
         };
         if ui.available_width() >= 620.0 {
-            ui.columns(2, |columns| {
-                selector(&mut columns[0], true);
-                selector(&mut columns[1], false);
-            });
+            paired_panels(ui, |ui, index| selector(ui, index == 0));
         } else {
-            selector(ui, true);
+            card(ui, |ui| selector(ui, true));
             ui.add_space(SPACE_S);
-            selector(ui, false);
+            card(ui, |ui| selector(ui, false));
         }
         if pick_first {
             self.pick_dump(Some(0));
@@ -2029,7 +2069,7 @@ impl Cc2App {
         }
         ui.add_space(SPACE_S);
         ScrollArea::vertical()
-            .id_salt("result_workspace")
+            .id_salt(("result_workspace", self.result_generation))
             .auto_shrink([false, false])
             .show(ui, |ui| match &result.kind {
                 ResultKind::Map { data, shape } => {
@@ -2056,9 +2096,8 @@ impl Cc2App {
                         self.map_plot,
                     );
                     ui.separator();
-                    egui::CollapsingHeader::new(Key::MeasurementDetails.text(language))
-                        .id_salt("measurement_geometry")
-                        .show(ui, |ui| Self::show_geometry(language, ui, report));
+                    ui.add_space(SPACE_S);
+                    Self::show_geometry(language, ui, report);
                 }
                 ResultKind::Comparison {
                     first,
@@ -2153,13 +2192,31 @@ impl Cc2App {
             };
             for row in items.chunks(count) {
                 ui.columns(count, |columns| {
-                    for ((key, value), column) in row.iter().zip(columns) {
-                        metric(
-                            column,
-                            key.text(language),
-                            value,
-                            matches!(key, Key::PeakToValley),
-                        );
+                    for (index, ((key, value), column)) in row.iter().zip(columns).enumerate() {
+                        let palette = Palette::of(column);
+                        let color = match key {
+                            Key::PeakToValley => palette.accent,
+                            Key::Minimum => palette.low_height,
+                            Key::Maximum => palette.high_height,
+                            _ => palette.text,
+                        };
+                        let bounds = Frame::new()
+                            .inner_margin(Margin {
+                                left: if index == 0 { 0 } else { 10 },
+                                ..Margin::ZERO
+                            })
+                            .show(column, |ui| metric(ui, key.text(language), value, color))
+                            .response
+                            .rect;
+                        if index != 0 {
+                            column.painter().line_segment(
+                                [
+                                    bounds.left_top() + Vec2::new(0.0, 3.0),
+                                    bounds.left_bottom() - Vec2::new(0.0, 3.0),
+                                ],
+                                Stroke::new(1.0_f32, palette.border),
+                            );
+                        }
                     }
                 });
             }
@@ -2361,33 +2418,29 @@ impl Cc2App {
 
     fn show_help(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
-        ui.set_max_width(ui.available_width().min(820.0));
-        for (title, body, open) in [
-            (Key::NewMeasurement, Key::CaptureHelp, true),
-            (Key::ViewMap, Key::ViewMapHelp, false),
+        ui.set_max_width(ui.available_width().min(900.0));
+        for (title, body) in [
+            (Key::NewMeasurement, Key::CaptureHelp),
+            (Key::ViewMap, Key::ViewMapHelp),
         ] {
-            egui::CollapsingHeader::new(title.text(language))
-                .id_salt(title.text(Language::En))
-                .default_open(open)
-                .show(ui, |ui| {
-                    ui.label(body.text(language));
-                });
+            ui.heading(title.text(language));
+            ui.label(body.text(language));
+            ui.add_space(SPACE_L);
+            ui.separator();
+            ui.add_space(SPACE_S);
         }
-        egui::CollapsingHeader::new(Key::DataAndDiagnostics.text(language))
-            .id_salt("help_storage")
-            .show(ui, |ui| {
-                ui.label(language.format(
-                    Key::StorageHelp,
-                    &[Argument::Text(self.dumps.len().to_string())],
-                ));
-                if ui
-                    .add(secondary_button(Key::OpenFolder.text(language)))
-                    .on_hover_text(self.root.display().to_string())
-                    .clicked()
-                {
-                    self.open_path(self.root.clone());
-                }
-            });
+        ui.heading(Key::DataAndDiagnostics.text(language));
+        ui.label(language.format(
+            Key::StorageHelp,
+            &[Argument::Text(self.dumps.len().to_string())],
+        ));
+        if ui
+            .add(secondary_button(Key::OpenFolder.text(language)))
+            .on_hover_text(self.root.display().to_string())
+            .clicked()
+        {
+            self.open_path(self.root.clone());
+        }
     }
 
     fn show_confirmations(&mut self, ctx: &egui::Context) {

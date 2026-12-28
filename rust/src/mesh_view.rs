@@ -265,7 +265,6 @@ pub fn show_pair(
                 data,
                 camera,
                 relative,
-                None,
                 Some(height),
             );
             show_heatmap(
@@ -280,12 +279,14 @@ pub fn show_pair(
         PlotMode::Combined => {
             let height = height.min(390.0);
             show_heatmap(language, ui, data, heatmap, relative, Some(height));
-            show_3d(language, ui, data, camera, relative, None, Some(height));
+            show_3d(language, ui, data, camera, relative, Some(height));
         }
-        PlotMode::Surface => show_3d(language, ui, data, camera, relative, None, Some(height)),
+        PlotMode::Surface => show_3d(language, ui, data, camera, relative, Some(height)),
         PlotMode::Heatmap => show_heatmap(language, ui, data, heatmap, relative, Some(height)),
     }
-    show_legend(language, ui, data.stats(relative));
+    if mode != PlotMode::Surface && data.stats(relative).peak_to_valley >= MIN_COLOR_SPAN {
+        ui.small(Key::ExtremaLegend.text(language));
+    }
 }
 
 fn plot_size(ui: &egui::Ui, height: Option<f32>) -> Vec2 {
@@ -318,10 +319,137 @@ fn show_legend(language: Language, ui: &mut egui::Ui, stats: MeshStats) {
             Key::LegendHeight,
             &[Argument::Text(format!("{:.3}", stats.max))],
         ));
-        if stats.peak_to_valley >= MIN_COLOR_SPAN {
-            ui.small(Key::ExtremaLegend.text(language));
-        }
     });
+}
+
+const LEGEND_MIN_WIDTH: f32 = 432.0;
+const LEGEND_GUTTER: f32 = 88.0;
+const PLOT_HEADER: f32 = 33.0;
+
+fn plot_frame(painter: &egui::Painter, rect: Rect, palette: Palette, title: &str) {
+    painter.rect_filled(rect, RADIUS, palette.plot);
+    painter.rect_filled(
+        Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + PLOT_HEADER)),
+        egui::CornerRadius {
+            nw: RADIUS,
+            ne: RADIUS,
+            ..Default::default()
+        },
+        palette.raised,
+    );
+    let line_y = rect.top() + PLOT_HEADER;
+    painter.line_segment(
+        [
+            Pos2::new(rect.left(), line_y),
+            Pos2::new(rect.right(), line_y),
+        ],
+        Stroke::new(1.0_f32, palette.border),
+    );
+    painter.rect_stroke(
+        rect,
+        RADIUS,
+        Stroke::new(1.0_f32, palette.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        rect.left_top() + Vec2::new(12.0, PLOT_HEADER * 0.5),
+        egui::Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(13.0),
+        palette.text,
+    );
+}
+
+fn vertical_legend(
+    language: Language,
+    painter: &egui::Painter,
+    rect: Rect,
+    palette: Palette,
+    stats: MeshStats,
+) {
+    let area = Rect::from_min_max(
+        Pos2::new(
+            rect.right() - LEGEND_GUTTER + 3.0,
+            rect.top() + PLOT_HEADER + 13.0,
+        ),
+        Pos2::new(rect.right() - 9.0, rect.bottom() - 48.0),
+    );
+    let bar = Rect::from_min_max(
+        area.left_top() + Vec2::new(8.0, 28.0),
+        Pos2::new(area.left() + 18.0, area.bottom() - 9.0),
+    );
+    painter.rect_filled(area, RADIUS, palette.panel);
+    painter.rect_stroke(
+        area,
+        RADIUS,
+        Stroke::new(1.0_f32, palette.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.text(
+        area.left_top() + Vec2::new(8.0, 9.0),
+        egui::Align2::LEFT_TOP,
+        Key::AxisZ.text(language),
+        FontId::proportional(11.0),
+        palette.muted,
+    );
+
+    let flat = stats.peak_to_valley < MIN_COLOR_SPAN;
+    for index in 0..32 {
+        let top = bar.top() + bar.height() * index as f32 / 32.0;
+        let bottom = bar.top() + bar.height() * (index + 1) as f32 / 32.0;
+        painter.rect_filled(
+            Rect::from_min_max(Pos2::new(bar.left(), top), Pos2::new(bar.right(), bottom)),
+            0.0,
+            height_color(if flat { 0.5 } else { 1.0 - index as f32 / 31.0 }),
+        );
+    }
+    let labels: &[f32] = if flat {
+        &[0.5]
+    } else {
+        &[0.0, 0.25, 0.5, 0.75, 1.0]
+    };
+    for &fraction in labels {
+        let y = bar.bottom() - bar.height() * fraction;
+        let value = stats.min + stats.peak_to_valley * f64::from(fraction);
+        let point = Pos2::new(bar.right(), y);
+        painter.line_segment(
+            [point, point + Vec2::new(4.0, 0.0)],
+            Stroke::new(1.0_f32, palette.muted),
+        );
+        painter.text(
+            point + Vec2::new(7.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            format!("{value:.3}"),
+            FontId::monospace(10.0),
+            palette.text,
+        );
+    }
+}
+
+fn plot_tooltip(
+    painter: &egui::Painter,
+    rect: Rect,
+    position: Pos2,
+    text: String,
+    palette: Palette,
+) {
+    let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), palette.text);
+    let size = galley.size() + Vec2::new(18.0, 14.0);
+    let edge = (rect.max - size - Vec2::splat(4.0)).max(rect.min + Vec2::splat(4.0));
+    let min = (position + Vec2::new(12.0, 12.0)).clamp(rect.min + Vec2::splat(4.0), edge);
+    let tooltip = Rect::from_min_size(min, size);
+    painter.rect_filled(tooltip, RADIUS, palette.panel);
+    painter.rect_stroke(
+        tooltip,
+        RADIUS,
+        Stroke::new(1.0_f32, palette.border),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(
+        tooltip.left_top() + Vec2::new(9.0, 7.0),
+        galley,
+        palette.text,
+    );
 }
 
 pub fn show_3d(
@@ -330,20 +458,21 @@ pub fn show_3d(
     data: &MeshData,
     camera: &mut Camera,
     relative: bool,
-    opacity: Option<f32>,
     height: Option<f32>,
 ) {
-    let opacity = opacity.unwrap_or(1.0);
+    let palette = Palette::of(ui);
     let size = plot_size(ui, height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, RADIUS, PLOT_BACKGROUND);
-    painter.rect_stroke(
-        rect,
-        RADIUS,
-        Stroke::new(1.0_f32, Palette::of(ui).border),
-        egui::StrokeKind::Inside,
+    plot_frame(&painter, rect, palette, Key::ViewSurface.text(language));
+    let wide = rect.width() >= LEGEND_MIN_WIDTH;
+    let group_width = (rect.height() * 1.13 + LEGEND_GUTTER).min(rect.width());
+    let group = Rect::from_center_size(rect.center(), Vec2::new(group_width, rect.height()));
+    let chart = Rect::from_min_max(
+        group.min + Vec2::new(8.0, PLOT_HEADER + 5.0),
+        group.max - Vec2::new(if wide { LEGEND_GUTTER + 7.0 } else { 8.0 }, 33.0),
     );
+    let pointer = response.hover_pos().filter(|point| chart.contains(*point));
 
     if response.dragged() {
         let delta = response.drag_delta();
@@ -362,16 +491,40 @@ pub fn show_3d(
         }
     }
 
+    let chart_painter = painter.with_clip_rect(chart);
     draw_surface(
-        language, &painter, &response, data, relative, camera, opacity,
+        language,
+        &chart_painter,
+        PlotRegion {
+            bounds: chart,
+            pointer,
+        },
+        data,
+        relative,
+        camera,
+        palette,
     );
-    painter.text(
-        rect.left_bottom() + Vec2::new(14.0, -24.0),
-        egui::Align2::LEFT_BOTTOM,
-        Key::RotateZoomHint.text(language),
-        FontId::proportional(12.0),
-        PLOT_MUTED,
-    );
+    let hint = Key::RotateZoomHint.text(language);
+    let hint_font = FontId::proportional(11.0);
+    if painter
+        .layout_no_wrap(hint.to_owned(), hint_font.clone(), palette.muted)
+        .size()
+        .x
+        <= rect.width() - 24.0
+    {
+        painter.text(
+            rect.left_bottom() + Vec2::new(12.0, -9.0),
+            egui::Align2::LEFT_BOTTOM,
+            hint,
+            hint_font,
+            palette.muted,
+        );
+    }
+    if wide {
+        vertical_legend(language, &painter, group, palette, data.stats(relative));
+    } else {
+        show_legend(language, ui, data.stats(relative));
+    }
 }
 
 #[derive(Clone)]
@@ -381,17 +534,23 @@ struct ProjectedTriangle {
     color: Color32,
 }
 
+#[derive(Clone, Copy)]
+struct PlotRegion {
+    bounds: Rect,
+    pointer: Option<Pos2>,
+}
+
 fn draw_surface(
     language: Language,
     painter: &egui::Painter,
-    response: &egui::Response,
+    region: PlotRegion,
     data: &MeshData,
     relative: bool,
     camera: &Camera,
-    opacity: f32,
+    palette: Palette,
 ) {
-    let rect = response.rect;
-    let hover = response.hover_pos();
+    let rect = region.bounds;
+    let hover = region.pointer;
     let values = data.values(relative);
     let display = data.display(relative);
     let stats = display.stats;
@@ -419,6 +578,23 @@ fn draw_surface(
         (center + Vec2::new(rx * scale, -py * scale), depth)
     };
 
+    let base_z = min - range * 0.16;
+    let guide = Stroke::new(0.7_f32, palette.plot_grid);
+    for &x in &data.xs {
+        let x = x as f32;
+        painter.line_segment(
+            [project(x, ymin, base_z).0, project(x, ymax, base_z).0],
+            guide,
+        );
+    }
+    for &y in &data.ys {
+        let y = y as f32;
+        painter.line_segment(
+            [project(xmin, y, base_z).0, project(xmax, y, base_z).0],
+            guide,
+        );
+    }
+
     let cell_count = data.ys.len().saturating_sub(1) * data.xs.len().saturating_sub(1);
     let mut triangles = Vec::with_capacity(cell_count * 2);
     for row in 0..data.ys.len().saturating_sub(1) {
@@ -433,15 +609,7 @@ fn draw_surface(
                 corners.map(|(x, y)| project(data.xs[x] as f32, data.ys[y] as f32, values[y][x]));
             let average_z = corners.iter().map(|(x, y)| values[*y][*x]).sum::<f64>() / 4.0;
             let t = display.normalized(average_z);
-            let mut color = height_color(t);
-            if opacity < 1.0 {
-                color = Color32::from_rgba_unmultiplied(
-                    color.r(),
-                    color.g(),
-                    color.b(),
-                    (255.0 * opacity) as u8,
-                );
-            }
+            let color = height_color(t);
             for indices in [[0, 1, 2], [0, 2, 3]] {
                 let triangle = indices.map(|index| projected[index]);
                 triangles.push(ProjectedTriangle {
@@ -465,6 +633,31 @@ fn draw_surface(
     }
     painter.add(Shape::mesh(mesh));
 
+    let line = Stroke::new(0.7_f32, Color32::from_rgba_unmultiplied(25, 42, 63, 107));
+    for (row, &y) in data.ys.iter().enumerate() {
+        for (col, &x) in data.xs.iter().enumerate() {
+            let from = project(x as f32, y as f32, values[row][col]).0;
+            if let Some(&next_x) = data.xs.get(col + 1) {
+                painter.line_segment(
+                    [
+                        from,
+                        project(next_x as f32, y as f32, values[row][col + 1]).0,
+                    ],
+                    line,
+                );
+            }
+            if let Some(&next_y) = data.ys.get(row + 1) {
+                painter.line_segment(
+                    [
+                        from,
+                        project(x as f32, next_y as f32, values[row + 1][col]).0,
+                    ],
+                    line,
+                );
+            }
+        }
+    }
+
     let mut nearest: Option<(f32, Pos2, i32, i32, f64)> = None;
     for (row, y) in data.ys.iter().enumerate() {
         for (col, x) in data.xs.iter().enumerate() {
@@ -472,7 +665,7 @@ fn draw_surface(
             painter.circle_filled(
                 position,
                 1.65,
-                Color32::from_rgba_unmultiplied(240, 247, 255, (210.0 * opacity) as u8),
+                heatmap_text(height_color(display.normalized(values[row][col]))),
             );
             if let Some(pointer) = hover {
                 let distance = pointer.distance(position);
@@ -507,7 +700,7 @@ fn draw_surface(
             egui::Align2::CENTER_CENTER,
             label,
             FontId::proportional(12.0),
-            screw_color,
+            palette.warning,
         );
     }
     let middle_col = data.xs.len() / 2;
@@ -517,7 +710,7 @@ fn draw_surface(
         egui::Align2::CENTER_CENTER,
         Key::BedFront.text(language),
         FontId::proportional(12.0),
-        PLOT_AXIS,
+        palette.accent,
     );
 
     if let Some((_, position, x, y, z)) = nearest {
@@ -530,33 +723,12 @@ fn draw_surface(
                 Argument::Text(format!("{:.6}", z)),
             ],
         );
-        let galley = painter.layout_no_wrap(text, FontId::proportional(13.0), PLOT_TEXT);
-        let tooltip = Rect::from_min_size(
-            position + Vec2::new(14.0, -52.0),
-            galley.size() + Vec2::new(18.0, 14.0),
-        );
-        painter.rect_filled(
-            tooltip,
-            7.0,
-            Color32::from_rgba_unmultiplied(8, 13, 21, 242),
-        );
-        painter.rect_stroke(
-            tooltip,
-            7.0,
-            Stroke::new(1.0_f32, PLOT_BORDER),
-            egui::StrokeKind::Inside,
-        );
-        painter.galley(tooltip.left_top() + Vec2::new(9.0, 7.0), galley, PLOT_TEXT);
+        plot_tooltip(painter, rect, position, text, palette);
     }
 }
 
 const HEATMAP_MIN_ZOOM: f32 = 1.0;
 const HEATMAP_MAX_ZOOM: f32 = 8.0;
-const PLOT_BACKGROUND: Color32 = Color32::from_rgb(15, 20, 27);
-const PLOT_BORDER: Color32 = Color32::from_rgb(43, 53, 65);
-const PLOT_TEXT: Color32 = Color32::from_rgb(230, 237, 244);
-const PLOT_MUTED: Color32 = Color32::from_rgb(160, 176, 195);
-const PLOT_AXIS: Color32 = Color32::from_rgb(128, 178, 248);
 const HEATMAP_MIN_LABEL: f32 = 7.5;
 const HEATMAP_MAX_LABEL: f32 = 13.0;
 
@@ -568,23 +740,29 @@ pub fn show_heatmap(
     relative: bool,
     height: Option<f32>,
 ) {
+    let palette = Palette::of(ui);
     let values = data.values(relative);
     let display = data.display(relative);
     let stats = display.stats;
     let size = plot_size(ui, height);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, RADIUS, PLOT_BACKGROUND);
-    painter.rect_stroke(
-        rect,
-        RADIUS,
-        Stroke::new(1.0_f32, Palette::of(ui).border),
-        egui::StrokeKind::Inside,
+    let title = format!(
+        "{} · {}",
+        Key::ViewHeatmap.text(language),
+        Key::AxisY.text(language),
     );
-
+    plot_frame(&painter, rect, palette, &title);
+    let wide = rect.width() >= LEGEND_MIN_WIDTH;
+    let left = 43.0;
+    let top = PLOT_HEADER + 25.0;
+    let bottom = 55.0;
+    let right = if wide { LEGEND_GUTTER + 25.0 } else { 31.0 };
+    let group_width = (rect.height() - top - bottom + left + right).min(rect.width());
+    let group = Rect::from_center_size(rect.center(), Vec2::new(group_width, rect.height()));
     let area = Rect::from_min_max(
-        rect.min + Vec2::new(46.0, 30.0),
-        rect.max - Vec2::new(40.0, 56.0),
+        group.min + Vec2::new(left, top),
+        group.max - Vec2::new(right, bottom),
     );
     let side = area.width().min(area.height()).max(80.0);
     let center = area.center();
@@ -643,7 +821,7 @@ pub fn show_heatmap(
         .layout_no_wrap(
             "0".to_owned(),
             FontId::monospace(HEATMAP_MAX_LABEL),
-            PLOT_TEXT,
+            palette.text,
         )
         .size()
         .x;
@@ -732,7 +910,7 @@ pub fn show_heatmap(
                 egui::Align2::RIGHT_CENTER,
                 y.to_string(),
                 FontId::proportional(tick_font),
-                PLOT_MUTED,
+                palette.muted,
             );
         }
     }
@@ -749,12 +927,11 @@ pub fn show_heatmap(
                 egui::Align2::CENTER_CENTER,
                 x.to_string(),
                 FontId::proportional(tick_font),
-                PLOT_MUTED,
+                palette.muted,
             );
         }
     }
 
-    let screw_color = Color32::from_rgb(255, 194, 82);
     let corner_labels = [
         (
             "RL",
@@ -786,55 +963,31 @@ pub fn show_heatmap(
             align,
             label,
             FontId::proportional(12.0),
-            screw_color,
+            palette.warning,
+        );
+    }
+    if view.zoom > HEATMAP_MIN_ZOOM + 1e-3 {
+        painter.text(
+            rect.right_top() + Vec2::new(-12.0, PLOT_HEADER * 0.5),
+            egui::Align2::RIGHT_CENTER,
+            format!("×{:.1}", view.zoom),
+            FontId::monospace(11.0),
+            palette.muted,
         );
     }
     painter.text(
-        rect.left_top() + Vec2::new(14.0, 9.0),
-        egui::Align2::LEFT_TOP,
-        Key::HeatmapAxisY.text(language),
-        FontId::proportional(11.5),
-        PLOT_MUTED,
+        Pos2::new(area.center().x, rect.top() + PLOT_HEADER + 6.0),
+        egui::Align2::CENTER_TOP,
+        Key::BedRear.text(language),
+        FontId::proportional(11.0),
+        palette.muted,
     );
-    let header_font = FontId::proportional(11.0);
-    let header_left = painter
-        .layout_no_wrap(
-            Key::HeatmapAxisY.text(language).to_owned(),
-            FontId::proportional(11.5),
-            PLOT_MUTED,
-        )
-        .size()
-        .x;
-    let header_right = if view.zoom > HEATMAP_MIN_ZOOM + 1e-3 {
-        let badge = format!("×{:.1}", view.zoom);
-        let width = painter
-            .layout_no_wrap(badge.clone(), header_font.clone(), PLOT_MUTED)
-            .size()
-            .x;
-        painter.text(
-            rect.right_top() + Vec2::new(-14.0, 9.0),
-            egui::Align2::RIGHT_TOP,
-            badge,
-            header_font.clone(),
-            PLOT_MUTED,
-        );
-        width
-    } else {
-        0.0
-    };
-    let show_back = rect.width() > header_left + header_right + 110.0;
-    if show_back {
-        painter.text(
-            Pos2::new(area.center().x, rect.top() + 9.0),
-            egui::Align2::CENTER_TOP,
-            Key::BedRear.text(language),
-            header_font,
-            PLOT_MUTED,
-        );
+    if wide {
+        vertical_legend(language, &painter, group, palette, stats);
     }
     let hint = Key::HeatmapControls.text(language);
     let hint_width = painter
-        .layout_no_wrap(hint.to_owned(), FontId::proportional(10.5), PLOT_MUTED)
+        .layout_no_wrap(hint.to_owned(), FontId::proportional(10.5), palette.muted)
         .size()
         .x;
     if rect.width() > hint_width + 40.0 {
@@ -843,7 +996,7 @@ pub fn show_heatmap(
             egui::Align2::RIGHT_BOTTOM,
             hint,
             FontId::proportional(10.5),
-            PLOT_MUTED,
+            palette.muted,
         );
     } else if rect.width() > 260.0 {
         painter.text(
@@ -851,7 +1004,7 @@ pub fn show_heatmap(
             egui::Align2::RIGHT_BOTTOM,
             Key::ScrollToZoom.text(language),
             FontId::proportional(10.5),
-            PLOT_MUTED,
+            palette.muted,
         );
     }
     painter.text(
@@ -859,7 +1012,7 @@ pub fn show_heatmap(
         egui::Align2::CENTER_CENTER,
         Key::HeatmapAxisX.text(language),
         FontId::proportional(12.0),
-        PLOT_AXIS,
+        palette.accent,
     );
 
     if let Some(pointer) = response.hover_pos() {
@@ -888,39 +1041,20 @@ pub fn show_heatmap(
                             Argument::Text(format!("{:.4}", values[row][col])),
                         ],
                     );
-                    let galley =
-                        painter.layout_no_wrap(text, FontId::proportional(13.0), PLOT_TEXT);
-                    let size = galley.size() + Vec2::new(18.0, 14.0);
-                    let mut min = pointer + Vec2::new(16.0, 16.0);
-                    if min.x + size.x > rect.right() - 6.0 {
-                        min.x = pointer.x - size.x - 10.0;
-                    }
-                    if min.y + size.y > rect.bottom() - 6.0 {
-                        min.y = pointer.y - size.y - 10.0;
-                    }
-                    let tooltip = Rect::from_min_size(min, size);
-                    painter.rect_filled(
-                        tooltip,
-                        7.0,
-                        Color32::from_rgba_unmultiplied(8, 13, 21, 242),
-                    );
-                    painter.rect_stroke(
-                        tooltip,
-                        7.0,
-                        Stroke::new(1.0_f32, PLOT_BORDER),
-                        egui::StrokeKind::Inside,
-                    );
-                    painter.galley(tooltip.left_top() + Vec2::new(9.0, 7.0), galley, PLOT_TEXT);
+                    plot_tooltip(&painter, rect, pointer, text, palette);
                 }
             }
         }
+    }
+    if !wide {
+        show_legend(language, ui, stats);
     }
 }
 
 fn heatmap_text(color: Color32) -> Color32 {
     let [red, green, blue, _] = color.to_array();
     let luminance = 0.2126 * f32::from(red) + 0.7152 * f32::from(green) + 0.0722 * f32::from(blue);
-    if luminance > 144.0 {
+    if luminance > 122.0 {
         Color32::from_rgb(15, 23, 36)
     } else {
         Color32::WHITE
@@ -953,6 +1087,49 @@ fn height_color(t: f32) -> Color32 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn both_plot_canvases_use_the_current_theme() {
+        use crate::ui_style::configure_style;
+        use cc2_bed_mesh::i18n::Theme;
+
+        let report = json!({"points": [
+            {"x": 0, "y": 0, "z": 0.1},
+            {"x": 1, "y": 0, "z": 0.2},
+            {"x": 0, "y": 1, "z": 0.3},
+            {"x": 1, "y": 1, "z": 0.4}
+        ]});
+        let data = MeshData::from_map_report(&report).unwrap();
+        let ctx = egui::Context::default();
+        for theme in [Theme::Light, Theme::Dark] {
+            configure_style(&ctx, theme);
+            let mut plot_color = Color32::TRANSPARENT;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 900.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        plot_color = Palette::of(ui).plot;
+                        show_pair(
+                            Language::En,
+                            ui,
+                            &data,
+                            &mut Camera::default(),
+                            &mut HeatmapView::default(),
+                            false,
+                            PlotMode::Combined,
+                        );
+                    });
+                },
+            );
+            assert_eq!(output.shapes.iter().filter(|shape| matches!(
+                &shape.shape, Shape::Rect(rect) if rect.fill == plot_color && rect.rect.height() >= 280.0
+            )).count(), 2);
+            assert_eq!(plot_color.r() > 127, theme == Theme::Light);
+        }
+    }
 
     #[test]
     fn color_scale_does_not_amplify_floating_point_noise() {

@@ -6,6 +6,8 @@ The top bar shows printer status and provides language and theme controls. Both 
 
 ## Automatic measurement
 
+On the New measurement page, follow the discovery, connection, and start steps. The eye button next to the password shows and hides the entered text.
+
 1. Open **New measurement**, select a profile or enter the printer IP address and password.
 2. Connect and wait until the printer is idle.
 3. Select an 11 × 11 or 4 × 4 grid, bed temperature and post-heating soak time.
@@ -23,6 +25,9 @@ Click **Record manually**, then start auto-leveling from the printer screen. Aft
 
 ## Bed map
 
+Opening a bed map from a dump or after recording selects the combined “2D and 3D” view and starts at the top of the result.
+
+- Both plots follow the selected theme. The height scale sits to the right on wide panels and below the plot on narrow panels.
 - Drag to rotate the 3D surface; use the mouse wheel to zoom.
 - Hover over a point to show X, Y and Z.
 - Zoom the heatmap with the mouse wheel, pan by dragging, and reset with a double-click or the **Reset camera** button.
@@ -33,7 +38,7 @@ Click **Record manually**, then start auto-leveling from the printer screen. Aft
 - **Relative to mean** subtracts the measurement mean.
 - **Shape without tilt** is the residual after subtracting the fitted tilt plane.
 
-Open **Geometry and adjustment** below the map for tilt, anomalies, and estimated screw adjustments. Suspicious points are flagged but not removed or corrected. If anomalies appear, repeat the measurement before adjusting the bed.
+Tilt, anomalies, and estimated screw adjustments are always shown below the map. Suspicious points are flagged but not removed or corrected. If anomalies appear, repeat the measurement before adjusting the bed.
 
 ## Comparison
 
@@ -41,6 +46,6 @@ Select two different captures and click **Compare and show maps**. The differenc
 
 ## Captures and results
 
-New automatic names contain the date, time, temperature, soak time and grid. Directories and source files are not renamed. Select a row in the library to build a map, rename the capture, open its folder, or use it for comparison.
+New automatic names contain the date, time, temperature, soak time and grid. Directories and source files are not renamed. Select a measurement from the library dropdown to build a map, rename the capture, open its folder, or use it for comparison.
 
 The **Export** menu opens the result folder, HTML, or CSV. A map saves `mesh_grid.csv`, a detailed JSON report, PNG and HTML. HTML uses the Plotly CDN; built-in maps do not require the internet. Reopening an unchanged capture reuses the existing result without creating a duplicate.

@@ -399,4 +399,12 @@ catalog! {
 
     ExtremaLegend => "Треугольники отмечают минимум и максимум", "Triangles mark the minimum and maximum";
     StorageHelp => "Дампов в библиотеке: {0}. Для HTML-отчётов нужен доступ к CDN Plotly. Встроенный просмотрщик работает без интернета.", "Dumps in library: {0}. HTML reports require access to the Plotly CDN. The built-in viewer works offline.";
+
+    FindPrinterStep => "1. Найдите или выберите принтер", "1. Find or select a printer";
+    ConnectPrinterStep => "2. Подключитесь к принтеру", "2. Connect to the printer";
+    StartMeasurementStep => "3. Настройте и запустите замер", "3. Set up and start a measurement";
+    EnterConnectionHint => "Введите IP и пароль LAN-режима, затем нажмите «Подключить и прочитать состояние».", "Enter the IP and LAN mode password, then select “Connect and read status”.";
+    ReadyMeasurementHint => "Принтер подключён. Выберите параметры справа и запустите выравнивание и запись.", "Printer connected. Choose the settings and start leveling and recording.";
+    ShowPassword => "Показать пароль", "Show password";
+    HidePassword => "Скрыть пароль", "Hide password";
 }
