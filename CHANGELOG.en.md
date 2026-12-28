@@ -2,7 +2,7 @@
 
 The project uses [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [2.5.1] — 2026-12-28
 
 - The library uses a scrollable dropdown to select measurements. Help sections are fully expanded.
 - Added connection step guidance and a password visibility button.
