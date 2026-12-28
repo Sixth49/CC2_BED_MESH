@@ -2,8 +2,14 @@
 
 The project uses [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## [2.5.1] — 2026-12-28
 
+- The library uses a scrollable dropdown to select measurements. Help sections are fully expanded.
+- Added connection step guidance and a password visibility button.
+- Bed geometry and screw recommendations remain visible below the map.
+- Aligned paired measurement, library, and comparison panels. Opening a new bed map selects “2D and 3D” and resets the result scroll position.
+- The heatmap and 3D surface follow the interface theme. The height scale sits beside each plot when enough space is available.
+- Redesigned the measurement setup, dump library, and map workspace. Added a light theme, a plot view selector, and statistics for the active mode.
 - The interface, PNG labels, and HTML reports are available in Russian and English. The interface language switches immediately and is saved between launches.
 
 ## [2.5.0] — 2026-12-10

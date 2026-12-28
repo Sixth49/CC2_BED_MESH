@@ -1,10 +1,15 @@
-use crate::mesh_view::{self, Camera, HeatmapView, MeshData};
+use crate::mesh_view::{self, Camera, HeatmapView, MeshData, PlotMode};
+use crate::ui_style::{
+    BUTTON_HEIGHT, FONT_CAPTION, FONT_PAGE, FONT_SECTION, Palette, SPACE_L, SPACE_M, SPACE_S, card,
+    configure_style, danger_button, metric, paired_panels, password_visibility, primary_button,
+    secondary_button, section_heading, status_dot,
+};
 use anyhow::{Result, anyhow};
 use cc2_bed_mesh::capture::{
     Capture, CaptureMode, CompletionState, DumpRecord, TimingEstimate, completion_ready,
     list_dumps, load_timing, record_completed_timing, rename_dump,
 };
-use cc2_bed_mesh::i18n::{Argument, Key, Language, Message};
+use cc2_bed_mesh::i18n::{Argument, Key, Language, Message, Preferences, Theme};
 use cc2_bed_mesh::printer::{self, DiscoveredPrinter, PrinterStatus};
 use cc2_bed_mesh::{core, profiles};
 use eframe::egui::{
@@ -16,46 +21,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, Instant};
-
-const BACKGROUND: Color32 = Color32::from_rgb(11, 13, 16);
-const SIDEBAR: Color32 = Color32::from_rgb(15, 18, 23);
-const PANEL: Color32 = Color32::from_rgb(20, 24, 30);
-const PANEL_HOVER: Color32 = Color32::from_rgb(29, 35, 43);
-const BORDER: Color32 = Color32::from_rgb(42, 48, 58);
-const TEXT: Color32 = Color32::from_rgb(232, 234, 237);
-const MUTED: Color32 = Color32::from_rgb(154, 163, 175);
-const ACCENT: Color32 = Color32::from_rgb(110, 168, 254);
-const SUCCESS: Color32 = Color32::from_rgb(79, 195, 138);
-const WARNING: Color32 = Color32::from_rgb(229, 177, 85);
-const ERROR: Color32 = Color32::from_rgb(240, 113, 120);
-
-const SPACE_S: f32 = 8.0;
-const SPACE_M: f32 = 12.0;
-const SPACE_L: f32 = 16.0;
-const SPACE_XXL: f32 = 24.0;
-const SPACE_3XL: f32 = 32.0;
-const FONT_CAPTION: f32 = 12.0;
-const FONT_BODY: f32 = 14.0;
-const FONT_SECTION: f32 = 18.0;
-const FONT_PAGE: f32 = 26.0;
-const BUTTON_HEIGHT: f32 = 36.0;
-const FORM_WIDTH: f32 = 520.0;
-/// The interface is designed against a 2560 × 1440 desktop. Larger displays get
-/// more room rather than larger text, like any ordinary Windows application;
-/// only smaller displays shrink the layout so that everything still fits.
-const DESIGN_SIZE: Vec2 = Vec2::new(2560.0, 1440.0);
-const MIN_UI_SCALE: f32 = 0.8;
-/// Never enlarge beyond 100 %: a bigger monitor must show more content, not the
-/// same content rendered larger. The operating system already handles real DPI
-/// scaling through `pixels_per_point`.
-const MAX_UI_SCALE: f32 = 1.0;
-/// How long a display report must stay unchanged before the adaptive scale is
-/// applied. Crossing the border between two monitors of different resolution
-/// makes the window be reported on the first and then on the second display
-/// again, so applying a scale on every report would flip the interface back and
-/// forth and blink. Waiting out a short unstable interval breaks that loop.
-const SCALE_SETTLE: Duration = Duration::from_millis(400);
+use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Page {
@@ -96,6 +62,30 @@ struct ResultView {
     report: Value,
     kind: ResultKind,
     reused: bool,
+    captions: Vec<DumpCaption>,
+}
+
+struct DumpCaption {
+    ru: Option<String>,
+    en: Option<String>,
+}
+
+impl DumpCaption {
+    fn from_report(report: &Value, field: &str) -> Self {
+        let path = report["source"][field].as_str().map(Path::new);
+        let caption = |language| path.and_then(|path| Cc2App::dump_name(path, language));
+        Self {
+            ru: caption(Language::Ru),
+            en: caption(Language::En),
+        }
+    }
+
+    fn text(&self, language: Language) -> Option<&str> {
+        match language {
+            Language::Ru => self.ru.as_deref(),
+            Language::En => self.en.as_deref(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -120,19 +110,19 @@ enum DumpSort {
 }
 
 struct PreferenceWriter {
-    worker: io::Result<(Sender<Language>, thread::JoinHandle<()>)>,
+    worker: io::Result<(Sender<Preferences>, thread::JoinHandle<()>)>,
     errors: Receiver<io::Error>,
 }
 
 impl PreferenceWriter {
     fn new(root: PathBuf, ctx: egui::Context) -> Self {
-        let (sender, receiver) = mpsc::channel::<Language>();
+        let (sender, receiver) = mpsc::channel::<Preferences>();
         let (report_error, errors) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("ui-preferences".into())
             .spawn(move || {
-                for language in receiver {
-                    if let Err(error) = language.save(&root) {
+                for preferences in receiver {
+                    if let Err(error) = preferences.save(&root) {
                         let _ = report_error.send(error);
                         ctx.request_repaint();
                     }
@@ -142,12 +132,12 @@ impl PreferenceWriter {
         Self { worker, errors }
     }
 
-    fn save(&self, language: Language) -> Result<()> {
+    fn save(&self, preferences: Preferences) -> Result<()> {
         self.worker
             .as_ref()
             .map_err(|error| io::Error::new(error.kind(), error.to_string()))?
             .0
-            .send(language)?;
+            .send(preferences)?;
         Ok(())
     }
 }
@@ -170,6 +160,7 @@ struct Cc2App {
     busy: bool,
     status: Message,
     language: Language,
+    theme: Theme,
     preferences: PreferenceWriter,
     status_error: bool,
     receiver: Option<Receiver<TaskResult>>,
@@ -178,11 +169,14 @@ struct Cc2App {
     selected_profile: Option<usize>,
     host: String,
     password: String,
+    password_visible: bool,
     profile_name: String,
     save_profile: bool,
     connected: bool,
+    connecting: bool,
     printer_status: Option<PrinterStatus>,
     discovered: Vec<DiscoveredPrinter>,
+    log_text: String,
     grid_size: u8,
     soak_minutes: u8,
     bed_temperature: u16,
@@ -206,28 +200,17 @@ struct Cc2App {
     relative: bool,
     map_mode: MapMode,
     comparison_tab: ComparisonTab,
+    map_plot: PlotMode,
+    result_generation: u64,
+    comparison_plot: PlotMode,
     confirm_cancel_capture: bool,
     confirm_delete_profile: bool,
     confirm_auto_leveling: bool,
-    /// Zoom factor that the adaptive scaling applied last; used to detect a
-    /// manual zoom (Ctrl +/−) that must not be overridden.
-    ui_scale: Option<((i32, i32), f32)>,
-    /// Display size reported on the latest frame and when that report started.
-    /// A scale is applied only after the display settles, so that moving the
-    /// window between two monitors does not flip the interface.
-    display_candidate: Option<(i32, i32)>,
-    display_since: Option<Instant>,
-    /// Zoom factor observed on the previous frame. `monitor_size` is reported in
-    /// points divided by the zoom that was active when it was measured, which is
-    /// one frame behind the zoom in the current input; remembering the previous
-    /// zoom is what makes the physical resolution calculation exact.
-    prev_zoom: f32,
-    /// Whether maximization was already requested for the current display.
-    maximize_requested: bool,
 }
 
 impl Cc2App {
     fn new(root: PathBuf, language: Language, ctx: egui::Context) -> Self {
+        let theme = Preferences::load(&root, language).theme;
         let preferences = PreferenceWriter::new(root.clone(), ctx);
         let (profiles, status, status_error) = match profiles::load(&root) {
             Ok(profiles) => (profiles, Key::Ready.into(), false),
@@ -251,6 +234,7 @@ impl Cc2App {
             busy: false,
             status,
             language,
+            theme,
             preferences,
             status_error,
             receiver: None,
@@ -259,11 +243,14 @@ impl Cc2App {
             selected_profile: None,
             host: String::new(),
             password: String::new(),
+            password_visible: false,
             profile_name: String::new(),
             save_profile: true,
             connected: false,
+            connecting: false,
             printer_status: None,
             discovered: Vec::new(),
+            log_text: String::new(),
             grid_size: 11,
             soak_minutes: 5,
             bed_temperature: 60,
@@ -287,104 +274,18 @@ impl Cc2App {
             relative: true,
             map_mode: MapMode::Absolute,
             comparison_tab: ComparisonTab::Separate,
+            map_plot: PlotMode::Combined,
+            result_generation: 0,
+            comparison_plot: PlotMode::Heatmap,
             confirm_cancel_capture: false,
             confirm_delete_profile: false,
             confirm_auto_leveling: false,
-            ui_scale: None,
-            display_candidate: None,
-            display_since: None,
-            prev_zoom: 1.0,
-            maximize_requested: false,
         }
     }
 
     fn reload_profiles(&mut self) -> Result<()> {
         self.profiles = profiles::load(&self.root)?;
         Ok(())
-    }
-
-    /// The layout is designed for a 2560 × 1440 desktop. On smaller displays the
-    /// whole point-based interface is scaled down proportionally so that text,
-    /// paddings and map sizes still fit; larger displays keep the design size and
-    /// simply show more of the map and table.
-    fn apply_adaptive_scale(&mut self, ctx: &egui::Context) {
-        let (monitor, ppp, native_ppp, maximized) = ctx.input(|input| {
-            (
-                input.viewport().monitor_size,
-                input.pixels_per_point,
-                input.viewport().native_pixels_per_point,
-                input.viewport().maximized.unwrap_or(false),
-            )
-        });
-        let Some(monitor) = monitor else {
-            return;
-        };
-        if monitor.x < 1.0 || monitor.y < 1.0 || !ppp.is_finite() || ppp <= 0.0 {
-            return;
-        }
-        // `monitor_size` is reported in points divided by the zoom factor that
-        // was active when egui measured the monitor, and that measurement is one
-        // frame older than the `pixels_per_point` in this input. Multiplying the
-        // report by the current zoom therefore gives a wrong physical size, the
-        // next frame computes a different scale, and the interface chases itself
-        // and blinks. Combining the previous frame's zoom with the stable native
-        // (OS) factor recovers the real physical size exactly.
-        let zoom = ctx.zoom_factor();
-        let native = native_ppp
-            .filter(|factor| factor.is_finite() && *factor > 0.0)
-            .unwrap_or_else(|| ppp / zoom.max(f32::EPSILON));
-        let physical = monitor * (self.prev_zoom * native);
-        self.prev_zoom = zoom;
-        // Quantize the key so float noise from the DPI transition cannot make
-        // two nearly equal displays look like different ones.
-        let key = (
-            (physical.x.round() as i32) & !7,
-            (physical.y.round() as i32) & !7,
-        );
-        let scale = (physical.x / DESIGN_SIZE.x)
-            .min(physical.y / DESIGN_SIZE.y)
-            .clamp(MIN_UI_SCALE, MAX_UI_SCALE);
-        // Moving the window across the border of two monitors, or changing the
-        // resolution, reports the new display for a frame or two and then the
-        // old one again. Wait until the report stops changing before applying a
-        // scale, so the interface cannot alternate between two zoom factors.
-        let now = Instant::now();
-        if self.display_candidate != Some(key) {
-            self.display_candidate = Some(key);
-            self.display_since = Some(now);
-            self.maximize_requested = false;
-        }
-        let settled = self
-            .display_since
-            .map(|since| now.duration_since(since) >= SCALE_SETTLE)
-            .unwrap_or(false);
-        if !settled {
-            // Ask for one deferred frame instead of spinning on `request_repaint`:
-            // a continuous repaint loop during the settle interval looks exactly
-            // like the blinking this is meant to remove.
-            ctx.request_repaint_after(SCALE_SETTLE / 4);
-            return;
-        }
-        // Recompute only when the display changes, so a manual interface zoom
-        // (Ctrl +/−) made by the user is preserved.
-        if self.ui_scale == Some((key, scale)) {
-            return;
-        }
-        self.ui_scale = Some((key, scale));
-        if (ctx.zoom_factor() - scale).abs() > 0.01 {
-            ctx.set_zoom_factor(scale);
-        }
-        // The window is laid out for 2560 × 1440; on smaller displays open it
-        // maximized so the layout keeps room for the maps. The command is sent
-        // once per display, otherwise a display that keeps reporting an
-        // unmaximized window would toggle it on every frame.
-        if !maximized
-            && !self.maximize_requested
-            && (physical.x < DESIGN_SIZE.x || physical.y < DESIGN_SIZE.y)
-        {
-            self.maximize_requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-        }
     }
 
     fn spawn(&mut self, status: Key, task: impl FnOnce() -> TaskResult + Send + 'static) {
@@ -401,6 +302,7 @@ impl Cc2App {
         if let Err(error) = worker {
             self.receiver = None;
             self.busy = false;
+            self.connecting = false;
             self.set_status(
                 Message::new(Key::WorkerStartFailed, vec![Argument::Error(error.into())]),
                 true,
@@ -417,6 +319,7 @@ impl Cc2App {
         let Some(result) = result else { return };
         self.receiver = None;
         self.busy = false;
+        self.connecting = false;
         match result {
             TaskResult::Connected(Ok(printer_status)) => {
                 self.connected = true;
@@ -542,6 +445,7 @@ impl Cc2App {
                     (Some(data), Some(shape)) => {
                         self.result = Some(ResultView {
                             directory,
+                            captions: vec![DumpCaption::from_report(&report, "dump")],
                             report,
                             kind: ResultKind::Map { data, shape },
                             reused,
@@ -549,6 +453,8 @@ impl Cc2App {
                         self.camera.reset();
                         self.heatmap.reset();
                         self.map_mode = MapMode::Absolute;
+                        self.map_plot = PlotMode::Combined;
+                        self.result_generation = self.result_generation.wrapping_add(1);
                         self.page = Page::Result;
                         self.status = if reused {
                             Key::MapReused.into()
@@ -572,6 +478,9 @@ impl Cc2App {
                     (Some(first), Some(second), Some(delta)) => {
                         self.result = Some(ResultView {
                             directory,
+                            captions: ["first_dump", "second_dump"]
+                                .map(|field| DumpCaption::from_report(&report, field))
+                                .into(),
                             report,
                             kind: ResultKind::Comparison {
                                 first,
@@ -627,6 +536,7 @@ impl Cc2App {
     }
 
     fn connect(&mut self) {
+        self.connecting = true;
         let host = self.host.clone();
         let password = self.password.clone();
         self.spawn(Key::Connecting, move || {
@@ -843,6 +753,7 @@ impl Cc2App {
             self.selected_profile = Some(index);
             self.host = profile.host;
             self.password = profile.password;
+            self.password_visible = false;
             self.profile_name = profile.name;
             self.connected = false;
             self.printer_status = None;
@@ -907,86 +818,6 @@ impl Cc2App {
     }
 }
 
-fn primary_button(text: &str) -> Button<'static> {
-    Button::new(
-        RichText::new(text.to_owned())
-            .size(FONT_BODY)
-            .color(Color32::from_rgb(10, 20, 32))
-            .strong(),
-    )
-    .fill(ACCENT)
-    .corner_radius(6.0)
-    .min_size(Vec2::new(0.0, BUTTON_HEIGHT))
-}
-
-fn secondary_button(text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_owned()).size(FONT_BODY).color(TEXT))
-        .fill(PANEL_HOVER)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(6.0)
-        .min_size(Vec2::new(0.0, BUTTON_HEIGHT))
-}
-
-fn danger_button(text: &str) -> Button<'static> {
-    Button::new(RichText::new(text.to_owned()).size(FONT_BODY).color(ERROR))
-        .fill(Color32::from_rgb(55, 30, 35))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(102, 50, 58)))
-        .corner_radius(6.0)
-        .min_size(Vec2::new(0.0, BUTTON_HEIGHT))
-}
-
-fn card(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui)) {
-    Frame::new()
-        .fill(PANEL)
-        .stroke(Stroke::new(1.0_f32, BORDER))
-        .corner_radius(8.0)
-        .inner_margin(Margin::same(16))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            content(ui);
-        });
-}
-
-fn section_heading(ui: &mut egui::Ui, title: &str, subtitle: &str) {
-    ui.label(RichText::new(title).size(FONT_SECTION).strong().color(TEXT));
-    ui.label(RichText::new(subtitle).size(13.0).color(MUTED));
-    ui.add_space(SPACE_M);
-}
-
-fn configure_style(ctx: &egui::Context) {
-    let mut style = (*ctx.style()).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = BACKGROUND;
-    style.visuals.window_fill = PANEL;
-    style.visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
-    style.visuals.extreme_bg_color = Color32::from_rgb(14, 17, 21);
-    style.visuals.selection.bg_fill = Color32::from_rgb(43, 72, 108);
-    style.visuals.widgets.inactive.bg_fill = PANEL_HOVER;
-    style.visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(38, 46, 56);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgb(47, 58, 71);
-    style.visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    style.spacing.item_spacing = Vec2::new(SPACE_S, SPACE_S);
-    style.spacing.button_padding = Vec2::new(SPACE_M, SPACE_S);
-    style.spacing.interact_size.y = BUTTON_HEIGHT;
-    for (text_style, size) in [
-        (egui::TextStyle::Small, FONT_CAPTION),
-        (egui::TextStyle::Body, FONT_BODY),
-        (egui::TextStyle::Button, FONT_BODY),
-        (egui::TextStyle::Heading, FONT_SECTION),
-    ] {
-        style.text_styles.insert(
-            text_style,
-            egui::FontId::new(size, egui::FontFamily::Proportional),
-        );
-    }
-    style.text_styles.insert(
-        egui::TextStyle::Monospace,
-        egui::FontId::new(FONT_CAPTION, egui::FontFamily::Monospace),
-    );
-    ctx.set_style(style);
-}
-
 pub fn run(language: Language) -> Result<()> {
     let root = core::application_root();
     core::ensure_directories(&root)?;
@@ -995,15 +826,15 @@ pub fn run(language: Language) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
-            .with_min_inner_size([1040.0, 700.0]),
+            .with_min_inner_size([600.0, 310.0]),
         ..Default::default()
     };
     eframe::run_native(
         "CC2 Bed Mesh",
         options,
         Box::new(move |creation| {
-            configure_style(&creation.egui_ctx);
             let mut app = Cc2App::new(root, language, creation.egui_ctx.clone());
+            configure_style(&creation.egui_ctx, app.theme);
             if recovered > 0 {
                 app.status = Message::new(
                     Key::RecoveredRecordings,
@@ -1018,126 +849,77 @@ pub fn run(language: Language) -> Result<()> {
 
 impl eframe::App for Cc2App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.apply_adaptive_scale(ctx);
+        self.draw_workspace(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(capture) = self.capture.take() {
+            let _ = capture.cancel();
+        }
+    }
+}
+
+impl Cc2App {
+    fn draw_workspace(&mut self, ctx: &egui::Context) {
         self.process_tasks();
         self.check_capture_completion();
         self.handle_dropped_files(ctx);
         if let Ok(error) = self.preferences.errors.try_recv() {
             self.set_status(
-                Message::new(Key::SaveLanguageFailed, vec![Argument::Error(error.into())]),
+                Message::new(
+                    Key::SaveAppearanceFailed,
+                    vec![Argument::Error(error.into())],
+                ),
                 true,
             );
         }
-        let language = self.language;
+        let compact = ctx.content_rect().width() < 850.0;
+        egui::TopBottomPanel::top("workbench_header").show(ctx, |ui| self.show_header(ui, compact));
+        egui::SidePanel::left("workbench_navigation")
+            .exact_width(if compact { 118.0 } else { 174.0 })
+            .show(ctx, |ui| self.show_navigation(ui));
 
-        egui::SidePanel::left("navigation")
-            .exact_width(208.0)
-            .frame(Frame::new().fill(SIDEBAR).inner_margin(Margin::same(16)))
-            .show(ctx, |ui| {
-                ui.add_space(SPACE_S);
-                ui.label(RichText::new("CC2").size(26.0).strong().color(ACCENT));
-                ui.label(RichText::new("BED MESH").size(13.0).strong().color(TEXT));
-                ui.label(
-                    RichText::new("Elegoo Centauri Carbon 2")
-                        .size(FONT_CAPTION)
-                        .color(MUTED),
-                );
-                ui.add_space(SPACE_3XL);
-                let items = [
-                    (Page::Capture, Key::NewMeasurement.text(language)),
-                    (Page::Dumps, Key::Dumps.text(language)),
-                    (Page::Compare, Key::Comparison.text(language)),
-                    (Page::Result, Key::BedMap.text(language)),
-                    (Page::Logs, Key::Logs.text(language)),
-                    (Page::Help, Key::Help.text(language)),
-                ];
-                for (page, label) in items {
-                    let selected = self.page == page;
-                    let response = ui.add_sized(
-                        Vec2::new(ui.available_width(), 40.0),
-                        egui::Button::selectable(
-                            selected,
-                            RichText::new(label).size(FONT_BODY).color(if selected {
-                                TEXT
-                            } else {
-                                MUTED
-                            }),
-                        ),
-                    );
-                    if response.clicked() {
-                        self.page = page;
-                    }
-                    ui.add_space(4.0);
-                }
-                ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
-                    let mut selected = language;
-                    ComboBox::from_id_salt("interface_language")
-                        .selected_text(language.native_name())
-                        .show_ui(ui, |ui| {
-                            for choice in [Language::Ru, Language::En] {
-                                ui.selectable_value(&mut selected, choice, choice.native_name());
-                            }
-                        });
-                    ui.label(RichText::new(Key::LanguageSetting.text(language)).color(MUTED));
-                    if selected != language {
-                        self.language = selected;
-                        self.sort_dumps();
-                        if let Err(error) = self.preferences.save(selected) {
-                            self.set_status(
-                                Message::new(Key::SaveLanguageFailed, vec![Argument::Error(error)]),
-                                true,
-                            );
+        egui::CentralPanel::default().show(ctx, |ui| {
+            let palette = Palette::of(ui);
+            Frame::new()
+                .inner_margin(Margin::same(if compact { 8 } else { 14 }))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(self.page_title()).size(FONT_PAGE).strong());
+                    ui.horizontal_wrapped(|ui| {
+                        if self.busy {
+                            ui.spinner();
                         }
-                        ctx.request_repaint();
-                    }
-                    ui.label(
-                        RichText::new(language.format(
-                            Key::Version,
-                            &[Argument::Text(env!("CARGO_PKG_VERSION").to_owned())],
-                        ))
-                        .size(FONT_CAPTION)
-                        .color(MUTED),
-                    );
-                    if self.capture.is_some() {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("●").color(SUCCESS));
-                            ui.label(RichText::new(Key::Recording.text(language)).color(SUCCESS));
-                        });
+                        ui.label(
+                            RichText::new(self.status.render(self.language))
+                                .size(FONT_CAPTION)
+                                .color(if self.status_error {
+                                    palette.error
+                                } else {
+                                    palette.muted
+                                }),
+                        );
+                    });
+                    ui.add_space(SPACE_S);
+                    ui.separator();
+                    ui.add_space(SPACE_S);
+                    match self.page {
+                        Page::Capture => self.show_capture(ui),
+                        Page::Dumps => self.show_dumps(ui),
+                        Page::Compare => {
+                            ScrollArea::vertical()
+                                .show(ui, |ui| self.show_compare(ui))
+                                .inner
+                        }
+                        Page::Result => self.show_result(ui),
+                        Page::Logs => self.show_logs(ui),
+                        Page::Help => {
+                            ScrollArea::vertical()
+                                .show(ui, |ui| self.show_help(ui))
+                                .inner
+                        }
                     }
                 });
-            });
-
-        egui::CentralPanel::default()
-            .frame(Frame::new().fill(BACKGROUND).inner_margin(Margin::same(24)))
-            .show(ctx, |ui| {
-                ui.set_max_width(ui.available_width().min(1600.0));
-                ui.label(
-                    RichText::new(self.page_title())
-                        .size(FONT_PAGE)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.horizontal(|ui| {
-                    if self.busy {
-                        ui.spinner();
-                    }
-                    let color = if self.status_error { ERROR } else { MUTED };
-                    ui.label(
-                        RichText::new(self.status.render(self.language))
-                            .size(FONT_CAPTION)
-                            .color(color),
-                    );
-                });
-                ui.add_space(SPACE_XXL);
-                match self.page {
-                    Page::Capture => self.show_capture(ui),
-                    Page::Dumps => self.show_dumps(ui),
-                    Page::Compare => self.show_compare(ui),
-                    Page::Result => self.show_result(ui),
-                    Page::Logs => self.show_logs(ui),
-                    Page::Help => self.show_help(ui),
-                }
-            });
+        });
 
         self.show_confirmations(ctx);
         if self.capture.is_some() {
@@ -1149,300 +931,522 @@ impl eframe::App for Cc2App {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(capture) = self.capture.take() {
-            let _ = capture.cancel();
+    fn show_header(&mut self, ui: &mut egui::Ui, compact: bool) {
+        let palette = Palette::of(ui);
+        let language = self.language;
+        let theme = self.theme;
+        let mut next = Preferences { language, theme };
+        let recording_disconnected = self
+            .capture
+            .as_ref()
+            .and_then(|capture| capture.stats.try_lock().ok())
+            .is_some_and(|stats| stats.disconnected);
+        let (state, color) = if recording_disconnected {
+            (Key::ConnectionLost, palette.error)
+        } else if self.capture.is_some() {
+            (Key::Recording, palette.success)
+        } else if self.connecting {
+            (Key::ConnectionPending, palette.accent)
+        } else if self.connected {
+            (Key::ConnectionOnline, palette.success)
+        } else {
+            (Key::ConnectionOffline, palette.muted)
+        };
+        Frame::new()
+            .inner_margin(Margin::symmetric(10, 4))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(21.0), egui::Sense::hover());
+                    for row in 0..3 {
+                        for col in 0..3 {
+                            let top = mark.min
+                                + Vec2::new(1.0 + col as f32 * 7.0, 1.0 + row as f32 * 7.0);
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_size(top, Vec2::splat(5.0)),
+                                1.0,
+                                if row == 1 || col == 1 {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                },
+                            );
+                        }
+                    }
+                    ui.label(RichText::new(if compact { "CC2" } else { "CC2 BED MESH" }).strong());
+                    ui.separator();
+                    status_dot(ui, color);
+                    ui.label(
+                        RichText::new(state.text(language))
+                            .size(FONT_CAPTION)
+                            .color(color),
+                    );
+                    if !compact
+                        && let Some(status) =
+                            self.printer_status.as_ref().filter(|_| self.connected)
+                    {
+                        ui.label(
+                            RichText::new(status.state_key().text(language))
+                                .size(FONT_CAPTION)
+                                .color(palette.muted),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ComboBox::from_id_salt("interface_language")
+                            .width(if compact { 44.0 } else { 78.0 })
+                            .selected_text(if compact {
+                                language.code().to_ascii_uppercase()
+                            } else {
+                                language.native_name().to_owned()
+                            })
+                            .show_ui(ui, |ui| {
+                                for choice in [Language::Ru, Language::En] {
+                                    ui.selectable_value(
+                                        &mut next.language,
+                                        choice,
+                                        choice.native_name(),
+                                    );
+                                }
+                            })
+                            .response
+                            .on_hover_text(Key::LanguageSetting.text(language));
+                        ComboBox::from_id_salt("interface_theme")
+                            .width(66.0)
+                            .selected_text(
+                                if theme == Theme::Dark {
+                                    Key::ThemeDark
+                                } else {
+                                    Key::ThemeLight
+                                }
+                                .text(language),
+                            )
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut next.theme,
+                                    Theme::Dark,
+                                    Key::ThemeDark.text(language),
+                                );
+                                ui.selectable_value(
+                                    &mut next.theme,
+                                    Theme::Light,
+                                    Key::ThemeLight.text(language),
+                                );
+                            })
+                            .response
+                            .on_hover_text(Key::Appearance.text(language));
+                    });
+                });
+            });
+        if next.language != language || next.theme != theme {
+            self.language = next.language;
+            self.theme = next.theme;
+            if next.language != language {
+                self.sort_dumps();
+            }
+            if next.theme != theme {
+                configure_style(ui.ctx(), next.theme);
+            }
+            if let Err(error) = self.preferences.save(next) {
+                self.set_status(
+                    Message::new(Key::SaveAppearanceFailed, vec![Argument::Error(error)]),
+                    true,
+                );
+            }
+            ui.ctx().request_repaint();
         }
     }
-}
 
-impl Cc2App {
-    fn show_capture(&mut self, ui: &mut egui::Ui) {
+    fn show_navigation(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
+        ui.add_space(SPACE_S);
+        for (page, label) in [
+            (Page::Capture, Key::NewMeasurement),
+            (Page::Dumps, Key::Dumps),
+            (Page::Compare, Key::Comparison),
+            (Page::Result, Key::BedMap),
+            (Page::Logs, Key::Logs),
+            (Page::Help, Key::Help),
+        ] {
+            if page == Page::Logs {
+                ui.add_space(SPACE_S);
+                ui.separator();
+            }
+            let selected = self.page == page;
+            let response = ui.add_sized(
+                [ui.available_width(), 32.0],
+                Button::selectable(selected, label.text(language)).wrap(),
+            );
+            if selected {
+                let rect = response.rect;
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        rect.left_top() + Vec2::new(0.0, 6.0),
+                        rect.left_bottom() + Vec2::new(2.0, -6.0),
+                    ),
+                    1.0,
+                    Palette::of(ui).accent,
+                );
+            }
+            if response.clicked() {
+                self.page = page;
+                if page == Page::Logs {
+                    self.refresh_log();
+                }
+            }
+        }
+        ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
+            ui.label(
+                RichText::new(language.format(
+                    Key::Version,
+                    &[Argument::Text(env!("CARGO_PKG_VERSION").to_owned())],
+                ))
+                .size(FONT_CAPTION)
+                .color(Palette::of(ui).muted),
+            );
+        });
+    }
+
+    fn show_capture(&mut self, ui: &mut egui::Ui) {
         ScrollArea::vertical()
+            .id_salt("capture_workspace")
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if self.capture.is_some() {
                     self.show_recording(ui);
                     return;
                 }
-                section_heading(
-                    ui,
-                    Key::PrinterConnection.text(language),
-                    Key::PrinterConnectionHint.text(language),
-                );
-                card(ui, |ui| {
-                    let form_width = FORM_WIDTH.min(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(Key::NetworkPrinters.text(language))
-                                .strong()
-                                .color(TEXT),
-                        );
-                        if ui
-                            .add_enabled(
-                                !self.busy,
-                                secondary_button(Key::FindPrinters.text(language)),
-                            )
-                            .clicked()
-                        {
-                            self.discover_printers();
+                if ui.available_width() >= 880.0 {
+                    paired_panels(ui, |ui, index| {
+                        if index == 0 {
+                            self.connection_form(ui);
+                        } else {
+                            self.measurement_form(ui);
                         }
                     });
-                    if !self.discovered.is_empty() {
-                        let mut selected = None;
-                        for (index, printer) in self.discovered.iter().enumerate() {
-                            if ui
-                                .add(secondary_button(&format!(
-                                    "{} · {} · {}",
-                                    printer.name, printer.model, printer.host
-                                )))
-                                .clicked()
-                            {
-                                selected = Some(index);
-                            }
-                        }
-                        if let Some(index) = selected {
-                            self.select_discovered(index);
-                        }
-                    }
-                    ui.add_space(SPACE_M);
-                    ui.label(
-                        RichText::new(Key::SavedPrinters.text(language))
-                            .strong()
-                            .color(TEXT),
-                    );
-                    let selected_text = self
-                        .selected_profile
-                        .and_then(|index| self.profiles.get(index))
-                        .map(|profile| profile.name.clone())
-                        .unwrap_or_else(|| Key::ChooseProfile.text(language).into());
-                    let mut selection = None;
-                    ComboBox::from_id_salt("printer_profiles")
-                        .selected_text(selected_text)
-                        .width(form_width)
-                        .show_ui(ui, |ui| {
-                            for (index, profile) in self.profiles.iter().enumerate() {
-                                if ui
-                                    .selectable_label(
-                                        self.selected_profile == Some(index),
-                                        format!("{} · {}", profile.name, profile.host),
-                                    )
-                                    .clicked()
-                                {
-                                    selection = Some(index);
-                                }
-                            }
-                        });
-                    if let Some(index) = selection {
-                        self.select_profile(index);
-                    }
-                    ui.add_space(SPACE_M);
-                    ui.label(RichText::new(Key::IpAddress.text(language)).color(MUTED));
-                    ui.add_enabled(
-                        !self.busy,
-                        egui::TextEdit::singleline(&mut self.host)
-                            .hint_text(Key::IpExample.text(language))
-                            .desired_width(form_width),
-                    );
-                    ui.label(RichText::new(Key::Password.text(language)).color(MUTED));
-                    ui.add_enabled(
-                        !self.busy,
-                        egui::TextEdit::singleline(&mut self.password)
-                            .password(true)
-                            .hint_text(Key::LanPassword.text(language))
-                            .desired_width(form_width),
-                    );
-                    ui.label(RichText::new(Key::ProfileName.text(language)).color(MUTED));
-                    ui.add_enabled(
-                        !self.busy,
-                        egui::TextEdit::singleline(&mut self.profile_name)
-                            .hint_text(Key::Optional.text(language))
-                            .desired_width(form_width),
-                    );
-                    ui.checkbox(&mut self.save_profile, Key::SavePrinter.text(language));
-                    ui.add_space(SPACE_M);
+                } else {
+                    card(ui, |ui| self.connection_form(ui));
+                    ui.add_space(SPACE_L);
+                    card(ui, |ui| self.measurement_form(ui));
+                }
+            });
+    }
+
+    fn connection_form(&mut self, ui: &mut egui::Ui) {
+        let language = self.language;
+
+        section_heading(
+            ui,
+            Key::PrinterConnection.text(language),
+            Key::PrinterConnectionHint.text(language),
+        );
+        let form_width = (ui.available_width() - 8.0).max(40.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(Key::FindPrinterStep.text(language))
+                    .strong()
+                    .color(Palette::of(ui).text),
+            );
+            if ui
+                .add_enabled(
+                    !self.busy,
+                    if !self.connected && self.host.trim().is_empty() {
+                        primary_button(ui, Key::FindPrinters.text(language))
+                    } else {
+                        secondary_button(Key::FindPrinters.text(language))
+                    },
+                )
+                .clicked()
+            {
+                self.discover_printers();
+            }
+        });
+        if !self.discovered.is_empty() {
+            let mut selected = None;
+            for (index, printer) in self.discovered.iter().enumerate() {
+                if ui
+                    .add(secondary_button(&format!(
+                        "{} · {} · {}",
+                        printer.name, printer.model, printer.host
+                    )))
+                    .clicked()
+                {
+                    selected = Some(index);
+                }
+            }
+            if let Some(index) = selected {
+                self.select_discovered(index);
+            }
+        }
+        ui.add_space(SPACE_M);
+        ui.label(
+            RichText::new(Key::SavedPrinters.text(language))
+                .strong()
+                .color(Palette::of(ui).text),
+        );
+        let selected_text = self
+            .selected_profile
+            .and_then(|index| self.profiles.get(index))
+            .map(|profile| profile.name.clone())
+            .unwrap_or_else(|| Key::ChooseProfile.text(language).into());
+        let mut selection = None;
+        ComboBox::from_id_salt("printer_profiles")
+            .selected_text(selected_text)
+            .width(form_width)
+            .show_ui(ui, |ui| {
+                for (index, profile) in self.profiles.iter().enumerate() {
                     if ui
-                        .add_enabled(
-                            !self.busy && !self.host.trim().is_empty() && !self.password.is_empty(),
-                            primary_button(Key::ConnectReadStatus.text(language)),
+                        .selectable_label(
+                            self.selected_profile == Some(index),
+                            format!("{} · {}", profile.name, profile.host),
                         )
                         .clicked()
                     {
-                        self.connected = false;
-                        self.connect();
+                        selection = Some(index);
                     }
-                });
-                ui.add_space(SPACE_L);
-                if let Some(printer_status) = self.printer_status.clone() {
-                    card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(Key::PrinterStatus.text(language))
-                                    .size(FONT_SECTION)
-                                    .strong()
-                                    .color(TEXT),
-                            );
-                            ui.label(
-                                RichText::new(printer_status.state_key().text(language))
-                                    .size(FONT_SECTION)
-                                    .color(if printer_status.is_idle() {
-                                        SUCCESS
-                                    } else {
-                                        WARNING
-                                    }),
-                            );
-                            if ui
-                                .add_enabled(
-                                    !self.busy,
-                                    secondary_button(Key::Refresh.text(language)),
-                                )
-                                .clicked()
-                            {
-                                self.refresh_printer_status();
-                            }
-                        });
-                        ui.label(
-                            RichText::new(language.format(
-                                Key::PrinterTemperatures,
-                                &[
-                                    Argument::Text(format!(
-                                        "{:.1}",
-                                        printer_status.nozzle_temperature.unwrap_or(0.0)
-                                    )),
-                                    Argument::Text(format!(
-                                        "{:.0}",
-                                        printer_status.nozzle_target.unwrap_or(0.0)
-                                    )),
-                                    Argument::Text(format!(
-                                        "{:.1}",
-                                        printer_status.bed_temperature.unwrap_or(0.0)
-                                    )),
-                                    Argument::Text(format!(
-                                        "{:.0}",
-                                        printer_status.bed_target.unwrap_or(0.0)
-                                    )),
-                                    Argument::Text(printer_status.sub_state.to_string()),
-                                ],
-                            ))
-                            .color(MUTED),
-                        );
-                    });
-                    ui.add_space(SPACE_L);
-                }
-                card(ui, |ui| {
-                    ui.label(
-                        RichText::new(Key::AutomaticMeasurement.text(language))
-                            .size(FONT_SECTION)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(Key::AutomaticMeasurementHint.text(language)).color(MUTED),
-                    );
-                    ui.add_space(SPACE_S);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(Key::Grid.text(language));
-                        ui.selectable_value(
-                            &mut self.grid_size,
-                            11,
-                            Key::StandardGrid.text(language),
-                        );
-                        ui.selectable_value(&mut self.grid_size, 4, Key::QuickGrid.text(language));
-                    });
-                    ui.add_space(SPACE_S);
-                    ui.style_mut().spacing.slider_width = 320.0;
-                    egui::Grid::new("measurement_settings")
-                        .num_columns(2)
-                        .spacing([SPACE_L, SPACE_M])
-                        .show(ui, |ui| {
-                            ui.label(Key::BedTemperature.text(language));
-                            ui.add_sized(
-                                [320.0, BUTTON_HEIGHT],
-                                egui::Slider::new(&mut self.bed_temperature, 0..=120).suffix(" °C"),
-                            );
-                            ui.end_row();
-                            ui.label(Key::HeatSoak.text(language));
-                            ui.add_sized(
-                                [320.0, BUTTON_HEIGHT],
-                                egui::Slider::new(&mut self.soak_minutes, 0..=60)
-                                    .suffix(Key::MinutesSuffix.text(language)),
-                            );
-                            ui.end_row();
-                        });
-                    ui.add_space(SPACE_S);
-                    ui.checkbox(&mut self.auto_finish, Key::AutoFinishHint.text(language));
-                    ui.label(RichText::new(Key::HeatSoakHint.text(language)).color(MUTED));
-                    ui.add_space(SPACE_S);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .add_enabled(
-                                !self.busy && self.connected,
-                                primary_button(Key::StartLevelingAndRecording.text(language)),
-                            )
-                            .clicked()
-                        {
-                            self.confirm_auto_leveling = true;
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.busy && self.connected,
-                                secondary_button(Key::ManualRecording.text(language)),
-                            )
-                            .clicked()
-                        {
-                            self.start_capture();
-                        }
-                    });
-                    ui.label(
-                        RichText::new(Key::StartLevelingWarning.text(language)).color(WARNING),
-                    );
-                });
-                ui.add_space(SPACE_L);
-                if self.selected_profile.is_some() {
-                    card(ui, |ui| {
-                        ui.label(
-                            RichText::new(Key::ManageProfile.text(language))
-                                .strong()
-                                .color(TEXT),
-                        );
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add(secondary_button(Key::SaveName.text(language)))
-                                .clicked()
-                            {
-                                match profiles::rename(&self.root, &self.host, &self.profile_name) {
-                                    Ok(()) => match self.reload_profiles() {
-                                        Ok(()) => {
-                                            self.set_status(Key::ProfileNameSaved.into(), false)
-                                        }
-                                        Err(error) => self.set_status(
-                                            Message::new(
-                                                Key::ProfileRenameReloadFailed,
-                                                vec![Argument::Error(error)],
-                                            ),
-                                            true,
-                                        ),
-                                    },
-                                    Err(error) => self.set_status(
-                                        Message::new(
-                                            Key::ProfileRenameFailed,
-                                            vec![Argument::Error(error)],
-                                        ),
-                                        true,
-                                    ),
-                                }
-                            }
-                            if ui
-                                .add(danger_button(Key::DeleteProfile.text(language)))
-                                .clicked()
-                            {
-                                self.confirm_delete_profile = true;
-                            }
-                        });
-                    });
                 }
             });
+        if let Some(index) = selection {
+            self.select_profile(index);
+        }
+        ui.add_space(SPACE_M);
+        ui.separator();
+        ui.label(RichText::new(Key::ConnectPrinterStep.text(language)).strong());
+        ui.label(RichText::new(Key::IpAddress.text(language)).color(Palette::of(ui).muted));
+        ui.add_enabled(
+            !self.busy,
+            egui::TextEdit::singleline(&mut self.host)
+                .hint_text(Key::IpExample.text(language))
+                .desired_width(form_width),
+        );
+        ui.label(RichText::new(Key::Password.text(language)).color(Palette::of(ui).muted));
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - BUTTON_HEIGHT - ui.spacing().item_spacing.x - 8.0)
+                .max(40.0);
+            ui.add_enabled(
+                !self.busy,
+                egui::TextEdit::singleline(&mut self.password)
+                    .password(!self.password_visible)
+                    .hint_text(Key::LanPassword.text(language))
+                    .desired_width(width)
+                    .min_size(Vec2::new(0.0, BUTTON_HEIGHT)),
+            );
+            let label = if self.password_visible {
+                Key::HidePassword
+            } else {
+                Key::ShowPassword
+            };
+            password_visibility(ui, &mut self.password_visible, label.text(language));
+        });
+        ui.label(RichText::new(Key::ProfileName.text(language)).color(Palette::of(ui).muted));
+        ui.add_enabled(
+            !self.busy,
+            egui::TextEdit::singleline(&mut self.profile_name)
+                .hint_text(Key::Optional.text(language))
+                .desired_width(form_width),
+        );
+        ui.checkbox(&mut self.save_profile, Key::SavePrinter.text(language));
+        ui.add_space(SPACE_M);
+        if ui
+            .add_enabled(
+                !self.busy && !self.host.trim().is_empty() && !self.password.is_empty(),
+                primary_button(ui, Key::ConnectReadStatus.text(language)),
+            )
+            .clicked()
+        {
+            self.connected = false;
+            self.connect();
+        }
+
+        ui.small(
+            if self.connected {
+                Key::ReadyMeasurementHint
+            } else {
+                Key::EnterConnectionHint
+            }
+            .text(language),
+        );
+        ui.add_space(SPACE_L);
+        if let Some(printer_status) = self.printer_status.clone() {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(Key::PrinterStatus.text(language))
+                            .size(FONT_SECTION)
+                            .strong()
+                            .color(Palette::of(ui).text),
+                    );
+                    ui.label(
+                        RichText::new(printer_status.state_key().text(language))
+                            .size(FONT_SECTION)
+                            .color(if printer_status.is_idle() {
+                                Palette::of(ui).success
+                            } else {
+                                Palette::of(ui).warning
+                            }),
+                    );
+                    if ui
+                        .add_enabled(!self.busy, secondary_button(Key::Refresh.text(language)))
+                        .clicked()
+                    {
+                        self.refresh_printer_status();
+                    }
+                });
+                ui.label(
+                    RichText::new(
+                        language.format(
+                            Key::PrinterTemperatures,
+                            &[
+                                Argument::Text(
+                                    printer_status
+                                        .nozzle_temperature
+                                        .map_or_else(|| "—".into(), |value| format!("{value:.1}")),
+                                ),
+                                Argument::Text(
+                                    printer_status
+                                        .nozzle_target
+                                        .map_or_else(|| "—".into(), |value| format!("{value:.0}")),
+                                ),
+                                Argument::Text(
+                                    printer_status
+                                        .bed_temperature
+                                        .map_or_else(|| "—".into(), |value| format!("{value:.1}")),
+                                ),
+                                Argument::Text(
+                                    printer_status
+                                        .bed_target
+                                        .map_or_else(|| "—".into(), |value| format!("{value:.0}")),
+                                ),
+                                Argument::Text(printer_status.sub_state.to_string()),
+                            ],
+                        ),
+                    )
+                    .color(Palette::of(ui).muted),
+                );
+            });
+            ui.add_space(SPACE_L);
+        }
+        if self.selected_profile.is_some() {
+            card(ui, |ui| {
+                ui.label(
+                    RichText::new(Key::ManageProfile.text(language))
+                        .strong()
+                        .color(Palette::of(ui).text),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add(secondary_button(Key::SaveName.text(language)))
+                        .clicked()
+                    {
+                        match profiles::rename(&self.root, &self.host, &self.profile_name) {
+                            Ok(()) => match self.reload_profiles() {
+                                Ok(()) => self.set_status(Key::ProfileNameSaved.into(), false),
+                                Err(error) => self.set_status(
+                                    Message::new(
+                                        Key::ProfileRenameReloadFailed,
+                                        vec![Argument::Error(error)],
+                                    ),
+                                    true,
+                                ),
+                            },
+                            Err(error) => self.set_status(
+                                Message::new(
+                                    Key::ProfileRenameFailed,
+                                    vec![Argument::Error(error)],
+                                ),
+                                true,
+                            ),
+                        }
+                    }
+                    if ui
+                        .add(danger_button(ui, Key::DeleteProfile.text(language)))
+                        .clicked()
+                    {
+                        self.confirm_delete_profile = true;
+                    }
+                });
+            });
+        }
+    }
+
+    fn measurement_form(&mut self, ui: &mut egui::Ui) {
+        let language = self.language;
+
+        ui.label(
+            RichText::new(Key::StartMeasurementStep.text(language))
+                .size(FONT_SECTION)
+                .strong()
+                .color(Palette::of(ui).text),
+        );
+        ui.label(
+            RichText::new(Key::AutomaticMeasurementHint.text(language))
+                .color(Palette::of(ui).muted),
+        );
+        ui.add_space(SPACE_S);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(Key::Grid.text(language));
+            ui.selectable_value(
+                &mut self.grid_size,
+                11,
+                Key::GridStandardShort.text(language),
+            )
+            .on_hover_text(Key::StandardGrid.text(language));
+            ui.selectable_value(&mut self.grid_size, 4, Key::GridQuickShort.text(language))
+                .on_hover_text(Key::QuickGrid.text(language));
+        });
+        ui.add_space(SPACE_S);
+        let slider_width = (ui.available_width() - 172.0).clamp(68.0, 210.0);
+        ui.spacing_mut().slider_width = slider_width;
+        egui::Grid::new("measurement_settings")
+            .num_columns(2)
+            .spacing([SPACE_L, SPACE_M])
+            .show(ui, |ui| {
+                ui.label(Key::BedTemperature.text(language));
+                ui.add_sized(
+                    [slider_width, BUTTON_HEIGHT],
+                    egui::Slider::new(&mut self.bed_temperature, 0..=120).suffix(" °C"),
+                );
+                ui.end_row();
+                ui.label(Key::HeatSoak.text(language));
+                ui.add_sized(
+                    [slider_width, BUTTON_HEIGHT],
+                    egui::Slider::new(&mut self.soak_minutes, 0..=60)
+                        .suffix(Key::MinutesSuffix.text(language)),
+                );
+                ui.end_row();
+            });
+        ui.add_space(SPACE_S);
+        ui.checkbox(&mut self.auto_finish, Key::AutoFinishHint.text(language));
+        ui.label(RichText::new(Key::HeatSoakHint.text(language)).color(Palette::of(ui).muted));
+        ui.add_space(SPACE_S);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    !self.busy && self.connected,
+                    primary_button(ui, Key::StartLevelingAndRecording.text(language)),
+                )
+                .clicked()
+            {
+                self.confirm_auto_leveling = true;
+            }
+            if ui
+                .add_enabled(
+                    !self.busy && self.connected,
+                    secondary_button(Key::ManualRecording.text(language)),
+                )
+                .clicked()
+            {
+                self.start_capture();
+            }
+        });
+        if !self.connected {
+            ui.label(RichText::new(Key::NeedPrinter.text(language)).color(Palette::of(ui).muted));
+        } else {
+            ui.label(
+                RichText::new(Key::StartLevelingWarning.text(language))
+                    .color(Palette::of(ui).warning),
+            );
+        }
+
+        ui.add_space(SPACE_L);
     }
 
     fn show_recording(&mut self, ui: &mut egui::Ui) {
@@ -1487,11 +1491,21 @@ impl Cc2App {
                 (3, Key::EstimatedRemaining.text(language), remaining),
             ] {
                 card(&mut columns[index], |ui| {
-                    ui.label(RichText::new(title).color(MUTED));
-                    ui.label(RichText::new(value).size(25.0).strong().color(TEXT));
+                    ui.label(RichText::new(title).color(Palette::of(ui).muted));
+                    ui.label(
+                        RichText::new(value)
+                            .size(25.0)
+                            .strong()
+                            .color(Palette::of(ui).text),
+                    );
                 });
             }
         });
+        let target_points = if self.target_grid == 4 { 16.0 } else { 121.0 };
+        ui.add(
+            egui::ProgressBar::new((self.detected_points as f32 / target_points).clamp(0.0, 1.0))
+                .desired_height(5.0),
+        );
         let average = self
             .timing
             .average_seconds
@@ -1514,13 +1528,17 @@ impl Cc2App {
                 ],
             )
         };
-        ui.label(RichText::new(timing_note).color(MUTED));
+        ui.label(RichText::new(timing_note).color(Palette::of(ui).muted));
         ui.add_space(16.0);
         let status_width = ui.available_width() - 36.0;
         card(ui, |ui| {
             ui.set_width(status_width);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("●").color(if disconnected { ERROR } else { SUCCESS }));
+                ui.label(RichText::new("●").color(if disconnected {
+                    Palette::of(ui).error
+                } else {
+                    Palette::of(ui).success
+                }));
                 ui.label(
                     RichText::new(if disconnected {
                         Key::Disconnected.text(language)
@@ -1528,7 +1546,11 @@ impl Cc2App {
                         Key::ReceivingData.text(language)
                     })
                     .size(18.0)
-                    .color(if disconnected { ERROR } else { SUCCESS }),
+                    .color(if disconnected {
+                        Palette::of(ui).error
+                    } else {
+                        Palette::of(ui).success
+                    }),
                 );
             });
             ui.label(
@@ -1545,24 +1567,26 @@ impl Cc2App {
                         }),
                     ],
                 ))
-                .color(MUTED),
+                .color(Palette::of(ui).muted),
             );
             if let Some(error) = error {
                 ui.label(
                     RichText::new(
                         language.format(Key::RecordingStreamError, &[Argument::Text(error)]),
                     )
-                    .color(ERROR),
+                    .color(Palette::of(ui).error),
                 );
             }
             ui.checkbox(&mut self.auto_finish, Key::AutoFinishStable.text(language));
-            ui.label(RichText::new(Key::ManualStopWarning.text(language)).color(WARNING));
+            ui.label(
+                RichText::new(Key::ManualStopWarning.text(language)).color(Palette::of(ui).warning),
+            );
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
                         !self.busy,
-                        primary_button(Key::FinishAndBuildMap.text(language)),
+                        primary_button(ui, Key::FinishAndBuildMap.text(language)),
                     )
                     .clicked()
                 {
@@ -1583,163 +1607,177 @@ impl Cc2App {
 
     fn show_dumps(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
-        section_heading(
-            ui,
-            Key::DumpLibrary.text(language),
-            Key::DumpLibraryHint.text(language),
-        );
-        card(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.busy && self.selected_dump.is_some(),
-                        primary_button(Key::BuildMap.text(language)),
-                    )
-                    .clicked()
-                    && let Some(path) = self.selected_dump.clone()
-                {
-                    self.analyze(path);
-                }
-                if ui
-                    .add(secondary_button(Key::ChooseFile.text(language)))
-                    .clicked()
-                {
-                    self.pick_dump(None);
-                }
-                if ui
-                    .add(secondary_button(Key::RefreshList.text(language)))
-                    .clicked()
-                {
-                    self.refresh_dumps();
-                }
-            });
-            ui.add_space(SPACE_S);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(Key::Sort.text(language)).color(MUTED));
-                let previous = self.dump_sort;
-                ComboBox::from_id_salt("dump_sort")
-                    .selected_text(match self.dump_sort {
-                        DumpSort::Newest => Key::NewestFirst.text(language),
-                        DumpSort::Oldest => Key::OldestFirst.text(language),
-                        DumpSort::NameAscending => Key::NameAscending.text(language),
-                        DumpSort::NameDescending => Key::NameDescending.text(language),
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.dump_sort,
-                            DumpSort::Newest,
-                            Key::NewestFirst.text(language),
-                        );
-                        ui.selectable_value(
-                            &mut self.dump_sort,
-                            DumpSort::Oldest,
-                            Key::OldestFirst.text(language),
-                        );
-                        ui.selectable_value(
-                            &mut self.dump_sort,
-                            DumpSort::NameAscending,
-                            Key::NameAscending.text(language),
-                        );
-                        ui.selectable_value(
-                            &mut self.dump_sort,
-                            DumpSort::NameDescending,
-                            Key::NameDescending.text(language),
-                        );
-                    });
-                if self.dump_sort != previous {
-                    self.sort_dumps();
-                }
-            });
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add(secondary_button(Key::ChooseFile.text(language)))
+                .clicked()
+            {
+                self.pick_dump(None);
+            }
+            if ui
+                .add(secondary_button(Key::RefreshList.text(language)))
+                .clicked()
+            {
+                self.refresh_dumps();
+            }
+            ui.separator();
+            ui.small(Key::Sort.text(language));
+            let previous = self.dump_sort;
+            ComboBox::from_id_salt("dump_sort")
+                .selected_text(match self.dump_sort {
+                    DumpSort::Newest => Key::NewestFirst.text(language),
+                    DumpSort::Oldest => Key::OldestFirst.text(language),
+                    DumpSort::NameAscending => Key::NameAscending.text(language),
+                    DumpSort::NameDescending => Key::NameDescending.text(language),
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.dump_sort,
+                        DumpSort::Newest,
+                        Key::NewestFirst.text(language),
+                    );
+                    ui.selectable_value(
+                        &mut self.dump_sort,
+                        DumpSort::Oldest,
+                        Key::OldestFirst.text(language),
+                    );
+                    ui.selectable_value(
+                        &mut self.dump_sort,
+                        DumpSort::NameAscending,
+                        Key::NameAscending.text(language),
+                    );
+                    ui.selectable_value(
+                        &mut self.dump_sort,
+                        DumpSort::NameDescending,
+                        Key::NameDescending.text(language),
+                    );
+                });
+            if self.dump_sort != previous {
+                self.sort_dumps();
+            }
         });
-        ui.add_space(SPACE_M);
-        let rows = self.dumps.clone();
-        let available = ui.available_height() - 230.0;
-        ScrollArea::vertical()
-            .max_height(available.max(160.0))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                if rows.is_empty() {
-                    card(ui, |ui| {
-                        ui.label(
-                            RichText::new(Key::NoLocalDumps.text(language))
-                                .strong()
-                                .color(TEXT),
-                        );
-                        ui.label(RichText::new(Key::NoLocalDumpsHint.text(language)).color(MUTED));
-                    });
-                }
-                for record in rows {
-                    let selected = self.selected_dump.as_ref() == Some(&record.path);
-                    let created = chrono::DateTime::parse_from_rfc3339(&record.created_at)
-                        .map(|date| date.format("%d.%m.%Y %H:%M:%S").to_string())
-                        .unwrap_or_else(|_| record.created_at.clone());
-                    let completed = record.status == "completed";
-                    Frame::new()
-                        .fill(if selected {
-                            Color32::from_rgb(29, 48, 70)
-                        } else {
-                            PANEL
-                        })
-                        .stroke(Stroke::new(1.0_f32, if selected { ACCENT } else { BORDER }))
-                        .corner_radius(8.0)
-                        .inner_margin(Margin::same(12))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.horizontal(|ui| {
-                                if ui
-                                    .selectable_label(
-                                        selected,
-                                        RichText::new(record.display_name(language))
-                                            .strong()
-                                            .color(TEXT),
-                                    )
-                                    .clicked()
-                                {
-                                    self.selected_dump = Some(record.path.clone());
-                                    self.dump_rename.clear();
-                                }
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(if completed {
-                                            Key::Completed.text(language)
-                                        } else {
-                                            Key::Incomplete.text(language)
-                                        })
-                                        .color(if completed { SUCCESS } else { WARNING }),
-                                    );
-                                });
-                            });
-                            ui.label(RichText::new(created).size(FONT_CAPTION).color(MUTED));
-                        });
-                    ui.add_space(SPACE_S);
+        ui.small(Key::DumpLibraryHint.text(language));
+        ui.add_space(SPACE_S);
+        if ui.available_width() >= 760.0 {
+            paired_panels(ui, |ui, index| {
+                if index == 0 {
+                    self.dump_list(ui);
+                } else {
+                    ScrollArea::vertical()
+                        .id_salt("dump_details_scroll")
+                        .show(ui, |ui| self.dump_details(ui));
                 }
             });
-        ui.add_space(SPACE_M);
+        } else {
+            card(ui, |ui| self.dump_list(ui));
+            ScrollArea::vertical()
+                .id_salt("dump_details_scroll")
+                .show(ui, |ui| {
+                    card(ui, |ui| self.dump_details(ui));
+                });
+        }
+    }
+
+    fn dump_list(&mut self, ui: &mut egui::Ui) {
+        let language = self.language;
+        ui.label(
+            RichText::new(language.format(
+                Key::DumpCount,
+                &[Argument::Text(self.dumps.len().to_string())],
+            ))
+            .strong(),
+        );
+        if self.dumps.is_empty() {
+            ui.label(Key::NoLocalDumpsHint.text(language));
+            return;
+        }
+        let current = self
+            .selected_dump
+            .as_ref()
+            .and_then(|path| self.dumps.iter().find(|record| &record.path == path))
+            .map_or_else(
+                || Key::NoSelection.text(language),
+                |record| record.display_name(language),
+            );
+        let mut selection = None;
+        ComboBox::from_id_salt("library_dump_selection")
+            .selected_text(current)
+            .width(ui.available_width())
+            .height(300.0)
+            .show_ui(ui, |ui| {
+                for (index, record) in self.dumps.iter().enumerate() {
+                    let selected = self.selected_dump.as_ref() == Some(&record.path);
+                    if ui
+                        .selectable_label(selected, record.display_name(language))
+                        .on_hover_text(&record.created_at)
+                        .clicked()
+                    {
+                        selection = Some(index);
+                    }
+                }
+            });
+        if let Some(index) = selection {
+            self.selected_dump = Some(self.dumps[index].path.clone());
+            self.dump_rename.clear();
+        }
+        if let Some(record) = self
+            .selected_dump
+            .as_ref()
+            .and_then(|path| self.dumps.iter().find(|record| &record.path == path))
+        {
+            let created = chrono::DateTime::parse_from_rfc3339(&record.created_at)
+                .map(|date| date.format("%d.%m.%Y %H:%M:%S").to_string())
+                .unwrap_or_else(|_| record.created_at.clone());
+            ui.small(created);
+            let palette = Palette::of(ui);
+            let (state, color) = if record.status == "completed" {
+                (Key::Completed, palette.success)
+            } else {
+                (Key::Incomplete, palette.warning)
+            };
+            ui.label(RichText::new(state.text(language)).color(color));
+        }
+    }
+
+    fn dump_details(&mut self, ui: &mut egui::Ui) {
+        let language = self.language;
         if let Some(path) = self.selected_dump.clone() {
             let managed = self
                 .dumps
                 .iter()
                 .find(|record| record.path == path)
                 .cloned();
-            card(ui, |ui| {
+            ui.scope(|ui| {
                 ui.label(
                     RichText::new(Key::SelectedFile.text(language))
                         .size(FONT_SECTION)
                         .strong()
-                        .color(TEXT),
+                        .color(Palette::of(ui).text),
                 );
-                ui.label(
-                    RichText::new(path.display().to_string())
-                        .size(FONT_CAPTION)
-                        .color(MUTED),
+                let label = managed.as_ref().map_or_else(
+                    || {
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned()
+                    },
+                    |record| record.display_name(language).to_owned(),
                 );
+                ui.label(label).on_hover_text(path.display().to_string());
+                if ui
+                    .add_enabled(!self.busy, primary_button(ui, Key::BuildMap.text(language)))
+                    .clicked()
+                {
+                    self.analyze(path.clone());
+                }
+                ui.separator();
                 if let Some(record) = managed.as_ref() {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(Key::Name.text(language));
                         ui.add(
                             egui::TextEdit::singleline(&mut self.dump_rename)
                                 .hint_text(record.display_name(language))
-                                .desired_width(280.0)
+                                .desired_width(ui.available_width())
                                 .char_limit(80),
                         );
                         if ui
@@ -1781,6 +1819,14 @@ impl Cc2App {
                     }
                 });
             });
+        } else {
+            ui.scope(|ui| {
+                section_heading(
+                    ui,
+                    Key::SelectedFile.text(language),
+                    Key::SelectDumpHint.text(language),
+                )
+            });
         }
     }
 
@@ -1792,9 +1838,14 @@ impl Cc2App {
         selected: &mut Option<PathBuf>,
         dumps: &[DumpRecord],
     ) {
-        card(ui, |ui| {
-            ui.set_min_height(116.0);
-            ui.label(RichText::new(title).size(FONT_SECTION).strong().color(TEXT));
+        ui.scope(|ui| {
+            ui.set_min_height(68.0);
+            ui.label(
+                RichText::new(title)
+                    .size(FONT_SECTION)
+                    .strong()
+                    .color(Palette::of(ui).text),
+            );
             let current = selected
                 .as_ref()
                 .and_then(|path| dumps.iter().find(|record| &record.path == path))
@@ -1812,12 +1863,18 @@ impl Cc2App {
                         );
                     }
                 });
+            let filename = selected
+                .as_ref()
+                .map(|path| {
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .unwrap_or_else(|| "—".into());
+            let response = ui.small(filename);
             if let Some(path) = selected.as_ref() {
-                ui.label(
-                    RichText::new(path.display().to_string())
-                        .size(FONT_CAPTION)
-                        .color(MUTED),
-                );
+                response.on_hover_text(path.display().to_string());
             }
         });
     }
@@ -1829,45 +1886,40 @@ impl Cc2App {
             Key::TwoMeasurements.text(language),
             Key::ComparisonHint.text(language),
         );
-        let dumps = self.dumps.clone();
+        let dumps = &self.dumps;
         let mut pick_first = false;
         let mut pick_second = false;
-        ui.columns(2, |columns| {
-            Self::dump_selector(
-                language,
-                &mut columns[0],
-                "first_dump",
-                Key::FirstMeasurement.text(language),
-                &mut self.first_dump,
-                &dumps,
-            );
-            columns[0].add_space(SPACE_S);
-            columns[0].horizontal(|ui| {
-                if ui
-                    .add(secondary_button(Key::ChooseJsonl.text(language)))
-                    .clicked()
-                {
-                    pick_first = true;
-                }
-            });
-            Self::dump_selector(
-                language,
-                &mut columns[1],
-                "second_dump",
-                Key::SecondMeasurement.text(language),
-                &mut self.second_dump,
-                &dumps,
-            );
-            columns[1].add_space(SPACE_S);
-            columns[1].horizontal(|ui| {
-                if ui
-                    .add(secondary_button(Key::ChooseJsonl.text(language)))
-                    .clicked()
-                {
-                    pick_second = true;
-                }
-            });
-        });
+        let mut selector = |ui: &mut egui::Ui, first: bool| {
+            let (id, title, selected, pick) = if first {
+                (
+                    "first_dump",
+                    Key::FirstMeasurement,
+                    &mut self.first_dump,
+                    &mut pick_first,
+                )
+            } else {
+                (
+                    "second_dump",
+                    Key::SecondMeasurement,
+                    &mut self.second_dump,
+                    &mut pick_second,
+                )
+            };
+            Self::dump_selector(language, ui, id, title.text(language), selected, dumps);
+            if ui
+                .add(secondary_button(Key::ChooseJsonl.text(language)))
+                .clicked()
+            {
+                *pick = true;
+            }
+        };
+        if ui.available_width() >= 620.0 {
+            paired_panels(ui, |ui, index| selector(ui, index == 0));
+        } else {
+            card(ui, |ui| selector(ui, true));
+            ui.add_space(SPACE_S);
+            card(ui, |ui| selector(ui, false));
+        }
         if pick_first {
             self.pick_dump(Some(0));
         }
@@ -1881,7 +1933,10 @@ impl Cc2App {
                 && self.second_dump.is_some()
                 && self.first_dump != self.second_dump;
             if ui
-                .add_enabled(enabled, primary_button(Key::CompareAndShow.text(language)))
+                .add_enabled(
+                    enabled,
+                    primary_button(ui, Key::CompareAndShow.text(language)),
+                )
                 .clicked()
             {
                 self.compare();
@@ -1893,23 +1948,27 @@ impl Cc2App {
                 std::mem::swap(&mut self.first_dump, &mut self.second_dump);
             }
         });
-        if self.first_dump.is_some() && self.first_dump == self.second_dump {
-            ui.label(RichText::new(Key::ChooseDifferentFiles.text(language)).color(ERROR));
+        if self.first_dump.is_none() || self.second_dump.is_none() {
+            ui.small(Key::MissingComparisonFile.text(language));
+        } else if self.first_dump == self.second_dump {
+            ui.label(
+                RichText::new(Key::ChooseDifferentFiles.text(language))
+                    .color(Palette::of(ui).error),
+            );
         }
     }
 
     fn show_result(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
-        let Some(mut result) = self.result.take() else {
+        let Some(result) = self.result.take() else {
             card(ui, |ui| {
-                ui.label(
-                    RichText::new(Key::NoResult.text(language))
-                        .strong()
-                        .color(TEXT),
+                section_heading(
+                    ui,
+                    Key::NoResult.text(language),
+                    Key::NoResultHint.text(language),
                 );
-                ui.label(RichText::new(Key::NoResultHint.text(language)).color(MUTED));
                 if ui
-                    .add(primary_button(Key::GoToDumps.text(language)))
+                    .add(primary_button(ui, Key::GoToDumps.text(language)))
                     .clicked()
                 {
                     self.page = Page::Dumps;
@@ -1917,65 +1976,60 @@ impl Cc2App {
             });
             return;
         };
-        let directory = result.directory.clone();
         let report = &result.report;
-        let reused = result.reused;
-        let kind = &mut result.kind;
-        let comparison = matches!(kind, ResultKind::Comparison { .. });
-        ui.horizontal(|ui| {
-            if ui
-                .add(secondary_button(Key::OpenFolder.text(language)))
-                .clicked()
-            {
-                self.open_path(&directory);
-            }
-            if ui
-                .add(secondary_button(Key::OpenHtml.text(language)))
-                .clicked()
-            {
-                self.open_path(directory.join(if comparison {
-                    "comparison_3d.html"
-                } else {
-                    "mesh_viewer.html"
-                }));
-            }
-            if ui
-                .add(secondary_button(Key::OpenCsv.text(language)))
-                .clicked()
-            {
-                self.open_path(directory.join(if comparison {
-                    "delta_grid.csv"
-                } else {
-                    "mesh_grid.csv"
-                }));
-            }
-            if reused {
-                ui.label(RichText::new(Key::ReusedResult.text(language)).color(SUCCESS));
-            }
-        });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(Key::Mode.text(language)).color(MUTED));
+        let comparison = matches!(result.kind, ResultKind::Comparison { .. });
+        ui.horizontal_wrapped(|ui| {
             if comparison {
-                ui.selectable_value(&mut self.relative, false, Key::AbsoluteZ.text(language));
-                ui.selectable_value(&mut self.relative, true, Key::RelativeToMean.text(language));
+                ui.selectable_value(
+                    &mut self.comparison_tab,
+                    ComparisonTab::Separate,
+                    Key::Separate.text(language),
+                );
+                ui.selectable_value(
+                    &mut self.comparison_tab,
+                    ComparisonTab::Delta,
+                    Key::Difference.text(language),
+                );
+                ui.separator();
+                if self.comparison_tab == ComparisonTab::Separate {
+                    ui.selectable_value(&mut self.relative, false, Key::AbsoluteZ.text(language));
+                    ui.selectable_value(
+                        &mut self.relative,
+                        true,
+                        Key::RelativeToMean.text(language),
+                    );
+                }
             } else {
-                ui.selectable_value(
-                    &mut self.map_mode,
-                    MapMode::Absolute,
-                    Key::AbsoluteZ.text(language),
-                );
-                ui.selectable_value(
-                    &mut self.map_mode,
-                    MapMode::Relative,
-                    Key::RelativeToMean.text(language),
-                );
-                ui.selectable_value(
-                    &mut self.map_mode,
-                    MapMode::Shape,
-                    Key::ShapeWithoutTilt.text(language),
-                );
+                for (mode, key) in [
+                    (MapMode::Absolute, Key::AbsoluteZ),
+                    (MapMode::Relative, Key::RelativeToMean),
+                    (MapMode::Shape, Key::ShapeWithoutTilt),
+                ] {
+                    ui.selectable_value(&mut self.map_mode, mode, key.text(language));
+                }
             }
+            let plot = if comparison && self.comparison_tab == ComparisonTab::Separate {
+                &mut self.comparison_plot
+            } else {
+                &mut self.map_plot
+            };
+            let view = |mode| {
+                match mode {
+                    PlotMode::Combined => Key::ViewCombined,
+                    PlotMode::Heatmap => Key::ViewHeatmap,
+                    PlotMode::Surface => Key::ViewSurface,
+                }
+                .text(language)
+            };
+            ComboBox::from_id_salt("plot_mode")
+                .selected_text(view(*plot))
+                .show_ui(ui, |ui| {
+                    for mode in [PlotMode::Combined, PlotMode::Heatmap, PlotMode::Surface] {
+                        ui.selectable_value(plot, mode, view(mode));
+                    }
+                })
+                .response
+                .on_hover_text(Key::ViewSelect.text(language));
             if ui
                 .add(secondary_button(Key::ResetCamera.text(language)))
                 .clicked()
@@ -1983,151 +2037,191 @@ impl Cc2App {
                 self.camera.reset();
                 self.heatmap.reset();
             }
-        });
-        ui.add_space(10.0);
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                match kind {
-                    ResultKind::Map { data, shape } => {
-                        if let Some(name) = report["source"]["dump"]
-                            .as_str()
-                            .and_then(|path| Self::dump_name(Path::new(path), language))
-                        {
-                            ui.label(RichText::new(name).size(FONT_CAPTION).color(MUTED));
-                            ui.add_space(SPACE_S);
-                        }
-                        Self::show_stats(language, ui, report);
-                        ui.add_space(10.0);
-                        Self::show_geometry(language, ui, report);
-                        ui.add_space(10.0);
-                        match self.map_mode {
-                            MapMode::Absolute => mesh_view::show_pair(
-                                language,
-                                ui,
-                                data,
-                                &mut self.camera,
-                                &mut self.heatmap,
-                                false,
-                            ),
-                            MapMode::Relative => mesh_view::show_pair(
-                                language,
-                                ui,
-                                data,
-                                &mut self.camera,
-                                &mut self.heatmap,
-                                true,
-                            ),
-                            MapMode::Shape => mesh_view::show_pair(
-                                language,
-                                ui,
-                                shape,
-                                &mut self.camera,
-                                &mut self.heatmap,
-                                false,
-                            ),
-                        }
-                    }
-                    ResultKind::Comparison {
-                        first,
-                        second,
-                        delta,
-                    } => {
-                        let first_name = Self::comparison_dump_name(language, report, "first_dump");
-                        let second_name =
-                            Self::comparison_dump_name(language, report, "second_dump");
-                        Self::show_comparison_stats(
-                            language,
-                            ui,
-                            first,
-                            second,
-                            &first_name,
-                            &second_name,
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(
-                                &mut self.comparison_tab,
-                                ComparisonTab::Separate,
-                                Key::Separate.text(language),
-                            );
-                            ui.selectable_value(
-                                &mut self.comparison_tab,
-                                ComparisonTab::Delta,
-                                Key::Difference.text(language),
-                            );
-                        });
-                        ui.add_space(10.0);
-                        match self.comparison_tab {
-                            ComparisonTab::Separate => {
-                                ui.columns(2, |columns| {
-                                    card(&mut columns[0], |ui| {
-                                        ui.label(
-                                            RichText::new(Key::FirstMeasurement.text(language))
-                                                .size(18.0)
-                                                .strong()
-                                                .color(TEXT),
-                                        );
-                                        ui.label(
-                                            RichText::new(&first_name).size(11.0).color(MUTED),
-                                        );
-                                        mesh_view::show_pair(
-                                            language,
-                                            ui,
-                                            first,
-                                            &mut self.camera,
-                                            &mut self.heatmap,
-                                            self.relative,
-                                        );
-                                    });
-                                    card(&mut columns[1], |ui| {
-                                        ui.label(
-                                            RichText::new(Key::SecondMeasurement.text(language))
-                                                .size(18.0)
-                                                .strong()
-                                                .color(TEXT),
-                                        );
-                                        ui.label(
-                                            RichText::new(&second_name).size(11.0).color(MUTED),
-                                        );
-                                        mesh_view::show_pair(
-                                            language,
-                                            ui,
-                                            second,
-                                            &mut self.camera,
-                                            &mut self.heatmap,
-                                            self.relative,
-                                        );
-                                    });
-                                });
-                            }
-                            ComparisonTab::Delta => {
-                                ui.label(
-                                    RichText::new(Key::DifferenceDefinition.text(language))
-                                        .size(17.0)
-                                        .strong()
-                                        .color(TEXT),
-                                );
-                                mesh_view::show_pair(
-                                    language,
-                                    ui,
-                                    delta,
-                                    &mut self.camera,
-                                    &mut self.heatmap,
-                                    false,
-                                );
-                            }
-                        }
+            ui.menu_button(Key::ExportActions.text(language), |ui| {
+                for (label, file) in [
+                    (
+                        Key::OpenHtml,
+                        if comparison {
+                            "comparison_3d.html"
+                        } else {
+                            "mesh_viewer.html"
+                        },
+                    ),
+                    (
+                        Key::OpenCsv,
+                        if comparison {
+                            "delta_grid.csv"
+                        } else {
+                            "mesh_grid.csv"
+                        },
+                    ),
+                    (Key::OpenFolder, ""),
+                ] {
+                    if ui.button(label.text(language)).clicked() {
+                        self.open_path(result.directory.join(file));
+                        ui.close();
                     }
                 }
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new(directory.display().to_string())
-                        .size(11.0)
-                        .color(MUTED),
-                );
+            });
+        });
+        if result.reused {
+            ui.small(Key::ReusedResult.text(language));
+        }
+        ui.add_space(SPACE_S);
+        ScrollArea::vertical()
+            .id_salt(("result_workspace", self.result_generation))
+            .auto_shrink([false, false])
+            .show(ui, |ui| match &result.kind {
+                ResultKind::Map { data, shape } => {
+                    let (display, relative) = match self.map_mode {
+                        MapMode::Absolute => (data, false),
+                        MapMode::Relative => (data, true),
+                        MapMode::Shape => (shape, false),
+                    };
+                    if let Some(name) = result
+                        .captions
+                        .first()
+                        .and_then(|caption| caption.text(language))
+                    {
+                        ui.small(name);
+                    }
+                    Self::show_metrics(language, ui, display, relative);
+                    mesh_view::show_pair(
+                        language,
+                        ui,
+                        display,
+                        &mut self.camera,
+                        &mut self.heatmap,
+                        relative,
+                        self.map_plot,
+                    );
+                    ui.separator();
+                    ui.add_space(SPACE_S);
+                    Self::show_geometry(language, ui, report);
+                }
+                ResultKind::Comparison {
+                    first,
+                    second,
+                    delta,
+                } => match self.comparison_tab {
+                    ComparisonTab::Delta => {
+                        ui.small(Key::DifferenceDefinition.text(language));
+                        Self::show_metrics(language, ui, delta, false);
+                        mesh_view::show_pair(
+                            language,
+                            ui,
+                            delta,
+                            &mut self.camera,
+                            &mut self.heatmap,
+                            false,
+                            self.map_plot,
+                        );
+                    }
+                    ComparisonTab::Separate => {
+                        let mut measurement =
+                            |ui: &mut egui::Ui, data: &MeshData, key: Key, field: &str| {
+                                ui.push_id(field, |ui| {
+                                    ui.heading(key.text(language));
+                                    let index = usize::from(field == "second_dump");
+                                    ui.small(
+                                        result
+                                            .captions
+                                            .get(index)
+                                            .and_then(|caption| caption.text(language))
+                                            .unwrap_or_else(|| {
+                                                Key::DumpNameUnavailable.text(language)
+                                            }),
+                                    );
+                                    Self::show_metrics(language, ui, data, self.relative);
+                                    mesh_view::show_pair(
+                                        language,
+                                        ui,
+                                        data,
+                                        &mut self.camera,
+                                        &mut self.heatmap,
+                                        self.relative,
+                                        self.comparison_plot,
+                                    );
+                                });
+                            };
+                        if ui.available_width() >= 710.0 {
+                            ui.columns(2, |columns| {
+                                measurement(
+                                    &mut columns[0],
+                                    first,
+                                    Key::FirstMeasurement,
+                                    "first_dump",
+                                );
+                                measurement(
+                                    &mut columns[1],
+                                    second,
+                                    Key::SecondMeasurement,
+                                    "second_dump",
+                                );
+                            });
+                        } else {
+                            measurement(ui, first, Key::FirstMeasurement, "first_dump");
+                            ui.separator();
+                            measurement(ui, second, Key::SecondMeasurement, "second_dump");
+                        }
+                    }
+                },
             });
         self.result = Some(result);
+    }
+
+    fn show_metrics(language: Language, ui: &mut egui::Ui, data: &MeshData, relative: bool) {
+        let stats = data.stats(relative);
+        let mm = |value: f64| {
+            language.format(Key::LegendHeight, &[Argument::Text(format!("{value:.4}"))])
+        };
+        let items = [
+            (Key::PeakToValley, mm(stats.peak_to_valley)),
+            (Key::Minimum, mm(stats.min)),
+            (Key::Maximum, mm(stats.max)),
+            (Key::MeanHeight, mm(stats.mean)),
+            (Key::Points, (data.xs.len() * data.ys.len()).to_string()),
+        ];
+        card(ui, |ui| {
+            let count = if ui.available_width() >= 650.0 {
+                5
+            } else if ui.available_width() >= 390.0 {
+                3
+            } else {
+                2
+            };
+            for row in items.chunks(count) {
+                ui.columns(count, |columns| {
+                    for (index, ((key, value), column)) in row.iter().zip(columns).enumerate() {
+                        let palette = Palette::of(column);
+                        let color = match key {
+                            Key::PeakToValley => palette.accent,
+                            Key::Minimum => palette.low_height,
+                            Key::Maximum => palette.high_height,
+                            _ => palette.text,
+                        };
+                        let bounds = Frame::new()
+                            .inner_margin(Margin {
+                                left: if index == 0 { 0 } else { 10 },
+                                ..Margin::ZERO
+                            })
+                            .show(column, |ui| metric(ui, key.text(language), value, color))
+                            .response
+                            .rect;
+                        if index != 0 {
+                            column.painter().line_segment(
+                                [
+                                    bounds.left_top() + Vec2::new(0.0, 3.0),
+                                    bounds.left_bottom() - Vec2::new(0.0, 3.0),
+                                ],
+                                Stroke::new(1.0_f32, palette.border),
+                            );
+                        }
+                    }
+                });
+            }
+        });
+        ui.add_space(SPACE_S);
     }
 
     fn show_geometry(language: Language, ui: &mut egui::Ui, report: &Value) {
@@ -2145,7 +2239,7 @@ impl Cc2App {
                 RichText::new(Key::BedGeometry.text(language))
                     .size(18.0)
                     .strong()
-                    .color(TEXT),
+                    .color(Palette::of(ui).text),
             );
             ui.label(
                 RichText::new(language.format(
@@ -2158,23 +2252,23 @@ impl Cc2App {
                         Argument::Text(format!("{:.4}", number("shape_rms_mm"))),
                     ],
                 ))
-                .color(TEXT),
+                .color(Palette::of(ui).text),
             );
-            ui.label(RichText::new(Key::ShapeModeHint.text(language)).color(MUTED));
+            ui.label(RichText::new(Key::ShapeModeHint.text(language)).color(Palette::of(ui).muted));
         });
         let anomalies = geometry["anomalies"].as_array();
         if let Some(anomalies) = anomalies.filter(|items| !items.is_empty()) {
             ui.add_space(8.0);
             Frame::new()
                 .fill(Color32::from_rgb(55, 43, 22))
-                .stroke(Stroke::new(1.0_f32, WARNING))
+                .stroke(Stroke::new(1.0_f32, Palette::of(ui).warning))
                 .corner_radius(10.0)
                 .inner_margin(Margin::same(14))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(Key::SuspectPoints.text(language))
                             .strong()
-                            .color(WARNING),
+                            .color(Palette::of(ui).warning),
                     );
                     for anomaly in anomalies {
                         ui.label(
@@ -2193,11 +2287,12 @@ impl Cc2App {
                                     )),
                                 ],
                             ))
-                            .color(TEXT),
+                            .color(Palette::of(ui).text),
                         );
                     }
                     ui.label(
-                        RichText::new(Key::SuspectPointsWarning.text(language)).color(WARNING),
+                        RichText::new(Key::SuspectPointsWarning.text(language))
+                            .color(Palette::of(ui).warning),
                     );
                 });
         }
@@ -2207,9 +2302,12 @@ impl Cc2App {
                 RichText::new(Key::ScrewAdjustments.text(language))
                     .size(18.0)
                     .strong()
-                    .color(TEXT),
+                    .color(Palette::of(ui).text),
             );
-            ui.label(RichText::new(Key::ScrewAdjustmentsHint.text(language)).color(WARNING));
+            ui.label(
+                RichText::new(Key::ScrewAdjustmentsHint.text(language))
+                    .color(Palette::of(ui).warning),
+            );
             egui::Grid::new("screw_recommendations")
                 .striped(true)
                 .show(ui, |ui| {
@@ -2219,7 +2317,7 @@ impl Cc2App {
                         Key::Turns.text(language),
                         Key::Action.text(language),
                     ] {
-                        ui.label(RichText::new(title).strong().color(MUTED));
+                        ui.label(RichText::new(title).strong().color(Palette::of(ui).muted));
                     }
                     ui.end_row();
                     for screw in geometry["screws"].as_array().into_iter().flatten() {
@@ -2261,7 +2359,10 @@ impl Cc2App {
                     }
                 });
             if geometry["screw_recommendations_reliable"].as_bool() == Some(false) {
-                ui.label(RichText::new(Key::ScrewAnomalyHint.text(language)).color(ERROR));
+                ui.label(
+                    RichText::new(Key::ScrewAnomalyHint.text(language))
+                        .color(Palette::of(ui).error),
+                );
             }
         });
     }
@@ -2279,127 +2380,19 @@ impl Cc2App {
         })
     }
 
-    fn comparison_dump_name(language: Language, report: &Value, field: &str) -> String {
-        report["source"][field]
-            .as_str()
-            .and_then(|path| Self::dump_name(Path::new(path), language))
-            .unwrap_or_else(|| Key::DumpNameUnavailable.text(language).into())
-    }
-
-    fn comparison_stat_card(
-        language: Language,
-        ui: &mut egui::Ui,
-        title: &str,
-        dump_name: &str,
-        stats: mesh_view::MeshStats,
-    ) {
-        card(ui, |ui| {
-            ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
-            if !dump_name.is_empty() {
-                ui.label(RichText::new(dump_name).size(11.0).color(MUTED));
-            }
-            ui.label(
-                RichText::new(language.format(
-                    Key::ComparisonStats,
-                    &[
-                        Argument::Text(format!("{:.4}", stats.min)),
-                        Argument::Text(format!("{:.4}", stats.max)),
-                        Argument::Text(format!("{:.4}", stats.peak_to_valley)),
-                    ],
-                ))
-                .size(14.0)
-                .color(TEXT),
-            );
-        });
-    }
-
-    fn show_comparison_stats(
-        language: Language,
-        ui: &mut egui::Ui,
-        first: &MeshData,
-        second: &MeshData,
-        first_name: &str,
-        second_name: &str,
-    ) {
-        ui.columns(2, |columns| {
-            Self::comparison_stat_card(
-                language,
-                &mut columns[0],
-                Key::FirstMeasurement.text(language),
-                first_name,
-                first.stats(false),
-            );
-            Self::comparison_stat_card(
-                language,
-                &mut columns[1],
-                Key::SecondMeasurement.text(language),
-                second_name,
-                second.stats(false),
-            );
-        });
-    }
-
-    fn show_stats(language: Language, ui: &mut egui::Ui, report: &Value) {
-        let summary = &report["summary"];
-        let values = [
-            (
-                Key::Points.text(language),
-                summary["point_count"]
-                    .as_u64()
-                    .map(|value| value.to_string())
-                    .unwrap_or_else(|| "121".into()),
-            ),
-            (
-                Key::Minimum.text(language),
-                summary["z_min_mm"]
-                    .as_f64()
-                    .map(|value| {
-                        language.format(Key::ValueMm, &[Argument::Text(format!("{:.4}", value))])
-                    })
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            (
-                Key::Maximum.text(language),
-                summary["z_max_mm"]
-                    .as_f64()
-                    .map(|value| {
-                        language.format(Key::ValueMm, &[Argument::Text(format!("{:.4}", value))])
-                    })
-                    .unwrap_or_else(|| "—".into()),
-            ),
-            (
-                Key::PeakToValley.text(language),
-                summary["peak_to_valley_mm"]
-                    .as_f64()
-                    .map(|value| {
-                        language.format(Key::ValueMm, &[Argument::Text(format!("{:.4}", value))])
-                    })
-                    .unwrap_or_else(|| "—".into()),
-            ),
-        ];
-        ui.columns(4, |columns| {
-            for (index, (title, value)) in values.into_iter().enumerate() {
-                card(&mut columns[index], |ui| {
-                    ui.label(RichText::new(title).size(11.0).color(MUTED));
-                    ui.label(RichText::new(value).size(18.0).strong().color(TEXT));
-                });
-            }
-        });
+    fn refresh_log(&mut self) {
+        self.log_text = core::recent_logs(&self.root, 300).join("\n");
     }
 
     fn show_logs(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
-        section_heading(
-            ui,
-            Key::ActivityLog.text(language),
-            Key::LogsHint.text(language),
-        );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .add(secondary_button(Key::Refresh.text(language)))
                 .clicked()
             {
-                self.status = Key::LogsRefreshed.into();
+                self.refresh_log();
+                self.set_status(Key::LogsRefreshed.into(), false);
             }
             if ui
                 .add(secondary_button(Key::OpenLogFolder.text(language)))
@@ -2408,21 +2401,16 @@ impl Cc2App {
                 self.open_path(self.root.join("logs"));
             }
         });
-        ui.add_space(10.0);
+        ui.small(Key::LogsHint.text(language));
+        ui.add_space(SPACE_S);
         card(ui, |ui| {
             ScrollArea::vertical()
-                .auto_shrink([false, false])
+                .id_salt("activity_log")
                 .show(ui, |ui| {
-                    let logs = core::recent_logs(&self.root, 300);
-                    if logs.is_empty() {
-                        ui.label(RichText::new(Key::NoLogEntries.text(language)).color(MUTED));
+                    if self.log_text.is_empty() {
+                        ui.label(Key::NoLogEntries.text(language));
                     } else {
-                        ui.label(
-                            RichText::new(logs.join("\n"))
-                                .family(egui::FontFamily::Monospace)
-                                .size(12.0)
-                                .color(TEXT),
-                        );
+                        ui.label(RichText::new(&self.log_text).monospace().size(FONT_CAPTION));
                     }
                 });
         });
@@ -2430,53 +2418,29 @@ impl Cc2App {
 
     fn show_help(&mut self, ui: &mut egui::Ui) {
         let language = self.language;
-        ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                section_heading(
-                    ui,
-                    Key::HowToUse.text(language),
-                    Key::HowToUseHint.text(language),
-                );
-                card(ui, |ui| {
-                    ui.label(
-                        RichText::new(Key::NewMeasurement.text(language))
-                            .size(18.0)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.label(RichText::new(Key::CaptureHelp.text(language)).color(TEXT));
-                });
-                ui.add_space(12.0);
-                card(ui, |ui| {
-                    ui.label(
-                        RichText::new(Key::ViewMap.text(language))
-                            .size(18.0)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.label(RichText::new(Key::ViewMapHelp.text(language)).color(TEXT));
-                });
-                ui.add_space(12.0);
-                card(ui, |ui| {
-                    ui.label(
-                        RichText::new(Key::DataAndDiagnostics.text(language))
-                            .size(18.0)
-                            .strong()
-                            .color(TEXT),
-                    );
-                    ui.label(
-                        RichText::new(language.format(
-                            Key::DataHelp,
-                            &[
-                                Argument::Text(self.root.display().to_string()),
-                                Argument::Text(self.dumps.len().to_string()),
-                            ],
-                        ))
-                        .color(TEXT),
-                    );
-                });
-            });
+        ui.set_max_width(ui.available_width().min(900.0));
+        for (title, body) in [
+            (Key::NewMeasurement, Key::CaptureHelp),
+            (Key::ViewMap, Key::ViewMapHelp),
+        ] {
+            ui.heading(title.text(language));
+            ui.label(body.text(language));
+            ui.add_space(SPACE_L);
+            ui.separator();
+            ui.add_space(SPACE_S);
+        }
+        ui.heading(Key::DataAndDiagnostics.text(language));
+        ui.label(language.format(
+            Key::StorageHelp,
+            &[Argument::Text(self.dumps.len().to_string())],
+        ));
+        if ui
+            .add(secondary_button(Key::OpenFolder.text(language)))
+            .on_hover_text(self.root.display().to_string())
+            .clicked()
+        {
+            self.open_path(self.root.clone());
+        }
     }
 
     fn show_confirmations(&mut self, ctx: &egui::Context) {
@@ -2485,6 +2449,7 @@ impl Cc2App {
             egui::Window::new(Key::ConfirmCancelRecording.text(language))
                 .id(egui::Id::new("cancel_recording"))
                 .collapsible(false)
+                .max_width((ctx.content_rect().width() - 24.0).clamp(280.0, 520.0))
                 .resizable(false)
                 .default_width(440.0)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -2492,12 +2457,13 @@ impl Cc2App {
                     ui.add_space(SPACE_S);
                     ui.label(Key::IncompleteDumpHint.text(language));
                     ui.label(
-                        RichText::new(Key::CancelLevelingWarning.text(language)).color(WARNING),
+                        RichText::new(Key::CancelLevelingWarning.text(language))
+                            .color(Palette::of(ui).warning),
                     );
                     ui.add_space(SPACE_L);
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add(danger_button(Key::CancelRecording.text(language)))
+                            .add(danger_button(ui, Key::CancelRecording.text(language)))
                             .clicked()
                         {
                             self.confirm_cancel_capture = false;
@@ -2516,6 +2482,7 @@ impl Cc2App {
             egui::Window::new(Key::ConfirmStartLeveling.text(language))
                 .id(egui::Id::new("start_leveling"))
                 .collapsible(false)
+                .max_width((ctx.content_rect().width() - 24.0).clamp(280.0, 520.0))
                 .resizable(false)
                 .default_width(480.0)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -2551,7 +2518,7 @@ impl Cc2App {
                     ui.add_space(SPACE_L);
                     ui.horizontal_wrapped(|ui| {
                         if ui
-                            .add(primary_button(Key::ConfirmStart.text(language)))
+                            .add(primary_button(ui, Key::ConfirmStart.text(language)))
                             .clicked()
                         {
                             self.confirm_auto_leveling = false;
@@ -2570,6 +2537,7 @@ impl Cc2App {
             egui::Window::new(Key::ConfirmDeleteProfile.text(language))
                 .id(egui::Id::new("delete_profile"))
                 .collapsible(false)
+                .max_width((ctx.content_rect().width() - 24.0).clamp(280.0, 520.0))
                 .resizable(false)
                 .default_width(440.0)
                 .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -2578,7 +2546,10 @@ impl Cc2App {
                     ui.label(Key::DeleteProfileHint.text(language));
                     ui.add_space(SPACE_L);
                     ui.horizontal_wrapped(|ui| {
-                        if ui.add(danger_button(Key::Delete.text(language))).clicked() {
+                        if ui
+                            .add(danger_button(ui, Key::Delete.text(language)))
+                            .clicked()
+                        {
                             self.confirm_delete_profile = false;
                             let host = self.host.clone();
                             match profiles::delete(&self.root, &host) {
@@ -2617,5 +2588,82 @@ impl Cc2App {
                     });
                 });
         }
+    }
+}
+
+#[cfg(test)]
+mod responsive_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn workspaces_render_at_requested_logical_sizes_in_both_languages_and_themes() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("cc2-layout-{}", cc2_bed_mesh::capture::stamp()));
+        std::fs::create_dir(&root)?;
+        let ctx = egui::Context::default();
+        let mut app = Cc2App::new(root.clone(), Language::Ru, ctx.clone());
+        let points: Vec<_> = (0..4)
+            .flat_map(|x| {
+                (0..4)
+                    .map(move |y| json!({"x": x * 80 + 6, "y": y * 80 + 6, "z": x as f64 / 100.0}))
+            })
+            .collect();
+        let report = json!({"points": points});
+        let data = MeshData::from_map_report(&report)
+            .ok_or_else(|| anyhow!("invalid layout test grid"))?;
+        app.result = Some(ResultView {
+            directory: root.clone(),
+            report,
+            kind: ResultKind::Map {
+                data: data.clone(),
+                shape: data,
+            },
+            reused: false,
+            captions: Vec::new(),
+        });
+
+        for theme in [Theme::Dark, Theme::Light] {
+            for language in [Language::Ru, Language::En] {
+                app.language = language;
+                app.theme = theme;
+                configure_style(&ctx, theme);
+                for (width, height) in [
+                    (1280.0, 720.0),
+                    (1366.0, 768.0),
+                    (1920.0, 1080.0),
+                    (2560.0, 1440.0),
+                ] {
+                    for dpi in [1.0, 1.25, 1.5, 2.0] {
+                        for page in [
+                            Page::Capture,
+                            Page::Dumps,
+                            Page::Compare,
+                            Page::Result,
+                            Page::Logs,
+                            Page::Help,
+                        ] {
+                            app.page = page;
+                            let input = egui::RawInput {
+                                screen_rect: Some(egui::Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    Vec2::new(width / dpi, height / dpi),
+                                )),
+                                ..Default::default()
+                            };
+                            let output = ctx.run(input, |ctx| app.draw_workspace(ctx));
+                            assert!(
+                                !output.shapes.is_empty(),
+                                "{page:?} {width}×{height} at {dpi}"
+                            );
+                            assert_eq!(app.page, page);
+                        }
+                    }
+                }
+            }
+        }
+        drop(app);
+        std::fs::remove_dir(root)?;
+        Ok(())
     }
 }

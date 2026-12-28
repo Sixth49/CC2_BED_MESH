@@ -39,21 +39,9 @@ impl Language {
     }
 
     pub fn save(self, root: &Path) -> io::Result<()> {
-        let path = root.join("ui_preferences.json");
-        let temporary = root.join(format!("ui_preferences_{}.tmp", crate::capture::stamp()));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)?;
-        let result = file
-            .write_all(format!("{{\"language\":\"{}\"}}\n", self.code()).as_bytes())
-            .and_then(|()| file.sync_all());
-        drop(file);
-        let result = result.and_then(|()| fs::rename(&temporary, path));
-        if result.is_err() {
-            let _ = fs::remove_file(temporary);
-        }
-        result
+        let mut preferences = Preferences::load(root, self);
+        preferences.language = self;
+        preferences.save(root)
     }
 
     #[cfg(windows)]
@@ -101,9 +89,48 @@ impl Language {
     }
 }
 
-#[derive(Deserialize)]
-struct Preferences {
-    language: Language,
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+pub struct Preferences {
+    pub language: Language,
+    #[serde(default)]
+    pub theme: Theme,
+}
+
+impl Preferences {
+    pub fn load(root: &Path, language: Language) -> Self {
+        fs::read(root.join("ui_preferences.json"))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or(Self {
+                language,
+                theme: Theme::Dark,
+            })
+    }
+
+    pub fn save(self, root: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec_pretty(&self)?;
+        let path = root.join("ui_preferences.json");
+        let temporary = root.join(format!("ui_preferences_{}.tmp", crate::capture::stamp()));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let result = file.write_all(&bytes).and_then(|()| file.sync_all());
+        drop(file);
+        let result = result.and_then(|()| fs::rename(&temporary, path));
+        if result.is_err() {
+            let _ = fs::remove_file(temporary);
+        }
+        result
+    }
 }
 
 macro_rules! catalog {
@@ -325,7 +352,15 @@ mod tests {
             Language::Ru
         );
 
+        assert_eq!(Preferences::load(&root, Language::Ru).theme, Theme::Dark);
+        Preferences {
+            language: Language::Ru,
+            theme: Theme::Light,
+        }
+        .save(&root)
+        .unwrap();
         Language::En.save(&root).unwrap();
+        assert_eq!(Preferences::load(&root, Language::Ru).theme, Theme::Light);
         assert_eq!(
             Language::load_with_default(&root, || Language::Ru),
             Language::En

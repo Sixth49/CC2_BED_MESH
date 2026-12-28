@@ -9,14 +9,14 @@
 
   [Русская версия](README.md)
 
-  [![Release](https://img.shields.io/badge/release-2.5.0-6ea8fe)](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)
+  [![Release](https://img.shields.io/badge/release-2.5.1-6ea8fe)](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)
   [![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)
   [![Rust](https://img.shields.io/badge/Rust-stable-orange)](rust/Cargo.toml)
   [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
   **[Download for Windows](https://github.com/Sixth49/CC2_BED_MESH/releases/latest)** · [Quick start](#quick-start) · [Documentation](#documentation)
 
-  <img src="assets/screenshots/bed-mesh-overview.png" alt="CC2 Bed Mesh showing a real 3D bed surface and heatmap">
+  <img src="assets/screenshots/bed-mesh-overview.png" alt="An 11 × 11 bed map with a 3D surface, heatmap, and measurement statistics in the dark theme">
 </div>
 
 ## Why CC2 Bed Mesh
@@ -30,17 +30,19 @@ The application is intended for CC2 owners who want to inspect bed geometry, com
 - **Automatic or manual capture** — start leveling from the application or from the printer screen.
 - **11 × 11 and 4 × 4 grids** — a full 121-point mesh or a faster 16-point diagnostic run.
 - **Controlled warm-up** — configurable bed temperature and soak time.
-- **Interactive maps** — rotate and zoom the 3D surface; zoom, pan and inspect every heatmap cell. Larger displays keep the interface size and show more of the map; smaller ones scale down and open maximized.
+- **Interactive maps** — rotate and zoom the 3D surface; zoom, pan and inspect every heatmap cell. The layout adapts to the available window width.
 - **Three views** — absolute Z, deviation from the mean, and shape with the fitted tilt removed.
 - **Measurement comparison** — separate maps and point-by-point “second − first” differences.
 - **Local reports** — CSV, JSON, PNG and interactive HTML output.
 - **Multiple printer profiles** — optional password encryption with Windows DPAPI.
 
-## See it in use
+## Light and dark themes
 
-![Two real measurements compared side by side](assets/screenshots/measurement-comparison.png)
+![The same 11 × 11 bed map with measurement statistics and bed geometry in the light theme](assets/screenshots/bed-mesh-light.png)
 
-Comparison opens in **Absolute Z** mode by default. Every map retains its source values; suspicious points are flagged rather than silently corrected.
+Theme and language controls are in the top bar, and both preferences persist between launches. Both screenshots were supplied by a user and show the same measurement in different themes.
+
+Comparison opens in **Absolute Z** mode by default.
 
 ## Quick start
 
@@ -55,11 +57,11 @@ Comparison opens in **Absolute Z** mode by default. Every map retains its source
 
 1. Download **`CC2-Bed-Mesh.exe`** from the [latest release](https://github.com/Sixth49/CC2_BED_MESH/releases/latest).
 2. Place it in a separate writable folder and run it. Python and additional runtimes are not required.
-3. Open **Новый замер**, select a saved printer or enter its IP address and password, then connect.
-4. Choose the grid, temperature and soak time. Click **Запустить выравнивание и запись** and confirm.
+3. Open **New measurement**, select a saved printer or enter its IP address and password, then connect.
+4. Choose the grid, temperature and soak time. Click **Start leveling and recording** and confirm.
 5. Wait for the complete grid. The application can stop recording automatically and build the map.
 
-To start leveling on the printer instead, choose **Только запись вручную** before starting it from the printer screen.
+To start leveling on the printer instead, choose **Record manually** before starting it from the printer screen.
 
 > **Safety:** remove models and foreign objects from the bed before leveling. Cancelling capture does not stop the printer's physical calibration or heating. A standard 11 × 11 run updates the printer's saved `default` mesh; the 4 × 4 diagnostic run does not.
 
